@@ -1166,11 +1166,6 @@ function renderOverlayParts(): void {
               <button class="btn" id="btn-check-update">Check Update</button>
             </div>
 
-            <div class="field">
-              <label>GitHub OTA Token (optional, for private repo auto-updates)</label>
-              <input class="input" id="inp-ota-token" type="password" placeholder="github_pat_..." value="${esc(s.otaToken)}" />
-            </div>
-
             <div class="divider"></div>
 
             <div class="row">

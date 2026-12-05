@@ -2,7 +2,8 @@ import { Capacitor } from '@capacitor/core';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import type { AppSettings } from '../types';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION: string =
+  (import.meta.env.VITE_APP_VERSION as string | undefined) || '1.0.0';
 
 export interface UpdateCheckResult {
   status: 'up-to-date' | 'updated' | 'unavailable' | 'error';
@@ -32,7 +33,7 @@ export async function checkAndApplyOtaUpdate(
   if (!Capacitor.isNativePlatform()) {
     return {
       status: 'unavailable',
-      message: `v${APP_VERSION} (web mode)`,
+      message: `v${APP_VERSION} (web)`,
     };
   }
 
@@ -42,34 +43,22 @@ export async function checkAndApplyOtaUpdate(
   }
 
   try {
-    const headers: Record<string, string> = {
-      Accept: 'application/vnd.github+json',
-    };
-    if (settings.otaToken.trim()) {
-      headers.Authorization = `Bearer ${settings.otaToken.trim()}`;
-    }
-
     const res = await fetch(
       `https://api.github.com/repos/${repo}/releases/latest`,
-      { headers }
+      { headers: { Accept: 'application/vnd.github+json' } }
     );
 
-    if (res.status === 404 || res.status === 401 || res.status === 403) {
-      return {
-        status: 'unavailable',
-        message: settings.otaToken.trim()
-          ? 'No release found or token invalid'
-          : 'Private repo — add a read-only token in Settings for silent OTA',
-      };
-    }
-
     if (!res.ok) {
-      return { status: 'error', message: `HTTP ${res.status}` };
+      return { status: 'error', message: `Release check HTTP ${res.status}` };
     }
 
     const release = (await res.json()) as {
       tag_name?: string;
-      assets?: Array<{ name: string; browser_download_url: string; url: string }>;
+      assets?: Array<{
+        name: string;
+        browser_download_url: string;
+        digest?: string;
+      }>;
     };
 
     const latestVersion = (release.tag_name || '').replace(/^v/, '');
@@ -79,22 +68,35 @@ export async function checkAndApplyOtaUpdate(
     }
 
     const current = await CapacitorUpdater.current();
-    const installedVersion = current.bundle.version || APP_VERSION;
-    if (installedVersion === latestVersion || latestVersion === APP_VERSION) {
-      return { status: 'up-to-date', version: installedVersion, message: `Up to date (${installedVersion})` };
+    const installedVersion =
+      current.bundle.version && current.bundle.version !== 'builtin'
+        ? current.bundle.version
+        : APP_VERSION;
+
+    if (installedVersion === latestVersion) {
+      return {
+        status: 'up-to-date',
+        version: installedVersion,
+        message: `Up to date (v${installedVersion})`,
+      };
     }
 
-    // Download & switch bundle
+    const checksum = (bundleAsset.digest || '').replace(/^sha256:/i, '').trim();
+    if (!checksum) {
+      return { status: 'error', message: 'Missing bundle SHA-256 checksum' };
+    }
+
     const bundle = await CapacitorUpdater.download({
       url: bundleAsset.browser_download_url,
       version: latestVersion,
+      checksum,
     });
     await CapacitorUpdater.set(bundle);
 
     return {
       status: 'updated',
       version: latestVersion,
-      message: `Updated to ${latestVersion}`,
+      message: `Updated to v${latestVersion}`,
     };
   } catch (err) {
     return {

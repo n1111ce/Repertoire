@@ -31,6 +31,8 @@ jobs:
         run: npm ci
 
       - name: Run tests & build web bundle
+        env:
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
         run: |
           npm test
           npm run build
