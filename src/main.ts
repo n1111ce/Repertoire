@@ -77,7 +77,6 @@ interface AppState {
   settings: AppSettings;
   activeRepertoireId: string | null;
   mode: AppMode;
-  flipped: boolean;
 
   // Build state
   currentNodeId: string;
@@ -106,7 +105,6 @@ const state: AppState = {
   settings: { ...DEFAULT_SETTINGS },
   activeRepertoireId: null,
   mode: 'practice',
-  flipped: false,
 
   currentNodeId: 'root',
   showNoteEditor: false,
@@ -165,10 +163,7 @@ function flashFeedback(kind: 'correct' | 'wrong', label: string): void {
 }
 
 function boardOrientation(): Side {
-  const rep = activeRep();
-  const base: Side = rep ? rep.color : 'white';
-  if (!state.flipped) return base;
-  return base === 'white' ? 'black' : 'white';
+  return activeRep()?.color ?? 'white';
 }
 
 /* ---------- Practice Engine ---------- */
@@ -798,9 +793,6 @@ function renderPanel(): void {
       <button class="icon-btn" id="btn-replay" title="Replay move" ${!nodeId ? 'disabled' : ''}>
         <span class="ico">${ICONS.refresh}</span>
       </button>
-      <button class="icon-btn" id="btn-flip" title="Flip board">
-        <span class="ico">${ICONS.flip}</span>
-      </button>
       <button class="icon-btn" id="btn-edit-pos" title="Inspect in Build">
         <span class="ico">${ICONS.book}</span>
       </button>
@@ -815,10 +807,6 @@ function renderPanel(): void {
 
     document.getElementById('btn-hint')?.addEventListener('click', showPracticeHint);
     document.getElementById('btn-replay')?.addEventListener('click', () => loadCurrentPracticeCard(true));
-    document.getElementById('btn-flip')?.addEventListener('click', () => {
-      state.flipped = !state.flipped;
-      syncBoard();
-    });
     document.getElementById('btn-edit-pos')?.addEventListener('click', () => {
       state.mode = 'build';
       if (nodeId && rep.nodes[nodeId]) state.currentNodeId = nodeId;
@@ -917,9 +905,6 @@ function renderPanel(): void {
       <button class="icon-btn" id="btn-nav-next" title="Forward" ${node.childrenIds.length === 0 ? 'disabled' : ''}>
         <span class="ico">${ICONS.next}</span>
       </button>
-      <button class="icon-btn" id="btn-flip" title="Flip board">
-        <span class="ico">${ICONS.flip}</span>
-      </button>
       <button class="icon-btn ${state.showNoteEditor || node.note ? 'active' : ''}" id="btn-note" title="Note">
         <span class="ico">${ICONS.note}</span>
       </button>
@@ -945,10 +930,6 @@ function renderPanel(): void {
     });
     document.getElementById('btn-nav-next')?.addEventListener('click', () => {
       if (node.childrenIds[0]) goBuildNode(node.childrenIds[0]);
-    });
-    document.getElementById('btn-flip')?.addEventListener('click', () => {
-      state.flipped = !state.flipped;
-      syncBoard();
     });
     document.getElementById('btn-note')?.addEventListener('click', () => {
       state.showNoteEditor = !state.showNoteEditor;
@@ -1225,7 +1206,6 @@ function wireOverlayEvents(): void {
       const id = row.dataset.selectRep!;
       state.activeRepertoireId = id;
       state.currentNodeId = 'root';
-      state.flipped = false;
       state.modal = 'none';
       await saveActiveRepertoireId(id);
       if (state.mode === 'practice') {
@@ -1304,7 +1284,6 @@ function wireOverlayEvents(): void {
     state.repertoires.unshift(rep);
     state.activeRepertoireId = rep.id;
     state.currentNodeId = rep.rootId;
-    state.flipped = false;
     state.mode = 'build';
     state.modal = 'none';
     await saveRepertoire(rep);
@@ -1364,7 +1343,6 @@ function wireOverlayEvents(): void {
       state.repertoires.unshift(repertoire);
       state.activeRepertoireId = repertoire.id;
       state.currentNodeId = repertoire.rootId;
-      state.flipped = false;
       state.modal = 'none';
       await saveRepertoire(repertoire);
       await saveActiveRepertoireId(repertoire.id);
