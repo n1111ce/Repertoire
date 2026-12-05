@@ -592,10 +592,29 @@ function esc(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function formatMoveLine(nodes: Array<{ ply: number; san: string }>): string {
+  const parts: string[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (!n.san) continue;
+    const moveNum = Math.ceil(n.ply / 2);
+    const isWhite = n.ply % 2 === 1;
+    if (isWhite) {
+      parts.push(`${moveNum}. ${n.san}`);
+    } else if (i === 0) {
+      parts.push(`${moveNum}... ${n.san}`);
+    } else {
+      parts.push(n.san);
+    }
+  }
+  return parts.join(' ');
+}
+
 function renderShell(): void {
   const root = document.getElementById('app')!;
   root.innerHTML = `
     <header class="topbar" id="topbar"></header>
+    <main class="panel" id="panel"></main>
     <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:0%"></div></div>
     <section class="board-section">
       <div class="board-wrap theme-${state.settings.boardTheme} ${state.settings.showCoordinates ? '' : 'hide-coords'}" id="board-wrap">
@@ -603,7 +622,8 @@ function renderShell(): void {
         <div class="feedback-badge" id="feedback-badge"></div>
       </div>
     </section>
-    <main class="panel" id="panel"></main>
+    <div class="lower-strip" id="lower-strip"></div>
+    <footer class="action-bar" id="action-bar"></footer>
     <div id="overlays"></div>
   `;
   mountBoard();
@@ -682,12 +702,16 @@ function renderTopbar(): void {
 
 function renderPanel(): void {
   const panel = document.getElementById('panel');
+  const lowerStrip = document.getElementById('lower-strip');
+  const actionBar = document.getElementById('action-bar');
   const progressFill = document.getElementById('progress-fill');
-  if (!panel) return;
+  if (!panel || !lowerStrip || !actionBar) return;
 
   const rep = activeRep();
   if (!rep) {
     if (progressFill) progressFill.style.width = '0%';
+    lowerStrip.innerHTML = '';
+    actionBar.innerHTML = '';
     panel.innerHTML = `
       <div class="practice-panel">
         <div class="practice-center">
@@ -724,7 +748,7 @@ function renderPanel(): void {
     let centerHtml = '';
     if (nodeId && rep.nodes[nodeId]) {
       const path = getPathToNode(rep, nodeId).slice(1);
-      const lineText = path.length > 0 ? path.map(formatMoveLabel).join(' ') : 'Starting position';
+      const lineText = path.length > 0 ? formatMoveLine(path) : 'Starting position';
       const note = rep.nodes[nodeId].note;
       centerHtml = `
         <div class="line-context">${esc(lineText)}</div>
@@ -761,20 +785,25 @@ function renderPanel(): void {
         </div>
         <div class="practice-center">${centerHtml}</div>
       </div>
-      <div class="action-bar">
-        <button class="icon-btn" id="btn-hint" title="Hint" ${!nodeId ? 'disabled' : ''}>
-          <span class="ico">${ICONS.hint}</span>
-        </button>
-        <button class="icon-btn" id="btn-replay" title="Replay move" ${!nodeId ? 'disabled' : ''}>
-          <span class="ico">${ICONS.refresh}</span>
-        </button>
-        <button class="icon-btn" id="btn-flip" title="Flip board">
-          <span class="ico">${ICONS.flip}</span>
-        </button>
-        <button class="icon-btn" id="btn-edit-pos" title="Inspect in Build">
-          <span class="ico">${ICONS.book}</span>
-        </button>
-      </div>
+    `;
+
+    lowerStrip.innerHTML = nodeId
+      ? `<span class="turn-hint"><span class="side-dot ${rep.color}"></span>Your move</span>`
+      : '';
+
+    actionBar.innerHTML = `
+      <button class="icon-btn" id="btn-hint" title="Hint" ${!nodeId ? 'disabled' : ''}>
+        <span class="ico">${ICONS.hint}</span>
+      </button>
+      <button class="icon-btn" id="btn-replay" title="Replay move" ${!nodeId ? 'disabled' : ''}>
+        <span class="ico">${ICONS.refresh}</span>
+      </button>
+      <button class="icon-btn" id="btn-flip" title="Flip board">
+        <span class="ico">${ICONS.flip}</span>
+      </button>
+      <button class="icon-btn" id="btn-edit-pos" title="Inspect in Build">
+        <span class="ico">${ICONS.book}</span>
+      </button>
     `;
 
     panel.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
@@ -833,7 +862,7 @@ function renderPanel(): void {
             )
             .join('');
 
-    // Show sibling variations or next-move branches
+    // Show sibling variations or next-move branches in lower strip right below the board
     const childNodes = node.childrenIds
       .map((id) => rep.nodes[id])
       .filter((n): n is NonNullable<typeof n> => Boolean(n));
@@ -854,7 +883,7 @@ function renderPanel(): void {
               .join('')}
           </div>
         `
-        : '';
+        : `<span class="turn-hint"><span class="side-dot ${fenTurn(node.fen)}"></span>${fenTurn(node.fen) === 'white' ? 'White' : 'Black'} to move</span>`;
 
     const noteBarHtml = state.showNoteEditor
       ? `
@@ -872,37 +901,39 @@ function renderPanel(): void {
     panel.innerHTML = `
       <div class="build-panel">
         <div class="move-strip" id="move-strip">${chipsHtml}</div>
-        ${branchBarHtml}
         ${noteBarHtml}
-      </div>
-      <div class="action-bar">
-        <button class="icon-btn" id="btn-nav-first" title="Start" ${node.id === rep.rootId ? 'disabled' : ''}>
-          <span class="ico">${ICONS.first}</span>
-        </button>
-        <button class="icon-btn" id="btn-nav-prev" title="Back" ${!node.parentId ? 'disabled' : ''}>
-          <span class="ico">${ICONS.prev}</span>
-        </button>
-        <button class="icon-btn" id="btn-nav-next" title="Forward" ${node.childrenIds.length === 0 ? 'disabled' : ''}>
-          <span class="ico">${ICONS.next}</span>
-        </button>
-        <button class="icon-btn" id="btn-flip" title="Flip board">
-          <span class="ico">${ICONS.flip}</span>
-        </button>
-        <button class="icon-btn ${state.showNoteEditor || node.note ? 'active' : ''}" id="btn-note" title="Note">
-          <span class="ico">${ICONS.note}</span>
-        </button>
-        ${
-          isAltLine
-            ? `<button class="icon-btn" id="btn-promote" title="Make main line"><span class="ico">${ICONS.star}</span></button>`
-            : `<button class="icon-btn" id="btn-drill-branch" title="Drill from here" ${node.childrenIds.length === 0 ? 'disabled' : ''}><span class="ico">${ICONS.target}</span></button>`
-        }
-        <button class="icon-btn danger" id="btn-del-branch" title="Delete branch" ${node.id === rep.rootId ? 'disabled' : ''}>
-          <span class="ico">${ICONS.trash}</span>
-        </button>
       </div>
     `;
 
-    panel.querySelectorAll<HTMLButtonElement>('[data-node]').forEach((btn) => {
+    lowerStrip.innerHTML = branchBarHtml;
+
+    actionBar.innerHTML = `
+      <button class="icon-btn" id="btn-nav-first" title="Start" ${node.id === rep.rootId ? 'disabled' : ''}>
+        <span class="ico">${ICONS.first}</span>
+      </button>
+      <button class="icon-btn" id="btn-nav-prev" title="Back" ${!node.parentId ? 'disabled' : ''}>
+        <span class="ico">${ICONS.prev}</span>
+      </button>
+      <button class="icon-btn" id="btn-nav-next" title="Forward" ${node.childrenIds.length === 0 ? 'disabled' : ''}>
+        <span class="ico">${ICONS.next}</span>
+      </button>
+      <button class="icon-btn" id="btn-flip" title="Flip board">
+        <span class="ico">${ICONS.flip}</span>
+      </button>
+      <button class="icon-btn ${state.showNoteEditor || node.note ? 'active' : ''}" id="btn-note" title="Note">
+        <span class="ico">${ICONS.note}</span>
+      </button>
+      ${
+        isAltLine
+          ? `<button class="icon-btn" id="btn-promote" title="Make main line"><span class="ico">${ICONS.star}</span></button>`
+          : `<button class="icon-btn" id="btn-drill-branch" title="Drill from here" ${node.childrenIds.length === 0 ? 'disabled' : ''}><span class="ico">${ICONS.target}</span></button>`
+      }
+      <button class="icon-btn danger" id="btn-del-branch" title="Delete branch" ${node.id === rep.rootId ? 'disabled' : ''}>
+        <span class="ico">${ICONS.trash}</span>
+      </button>
+    `;
+
+    document.querySelectorAll<HTMLButtonElement>('[data-node]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (btn.dataset.node) goBuildNode(btn.dataset.node);
       });

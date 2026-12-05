@@ -242,21 +242,29 @@ body {
   height: 100% !important;
 }
 
-/* Board Themes (Authentic Lichess Palettes) */
+/* Board Themes (Authentic Lichess Palettes, 2x2 repeating SVG) */
 .theme-brown cg-board {
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'><rect width='8' height='8' fill='%23b58863'/><path d='M0 0h1v1H0zm2 0h1v1H2zm4 0h1v1H4zm6 0h1v1H6zM1 1h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 2h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 3h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 4h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 5h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 6h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 7h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7z' fill='%23f0d9b5'/></svg>") !important;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'><rect width='2' height='2' fill='%23b58863'/><rect x='0' y='0' width='1' height='1' fill='%23f0d9b5'/><rect x='1' y='1' width='1' height='1' fill='%23f0d9b5'/></svg>") !important;
+  background-size: 25% 25% !important;
+  background-repeat: repeat !important;
 }
 
 .theme-green cg-board {
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'><rect width='8' height='8' fill='%2386a666'/><path d='M0 0h1v1H0zm2 0h1v1H2zm4 0h1v1H4zm6 0h1v1H6zM1 1h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 2h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 3h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 4h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 5h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 6h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 7h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7z' fill='%23ffffdd'/></svg>") !important;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'><rect width='2' height='2' fill='%2386a666'/><rect x='0' y='0' width='1' height='1' fill='%23ffffdd'/><rect x='1' y='1' width='1' height='1' fill='%23ffffdd'/></svg>") !important;
+  background-size: 25% 25% !important;
+  background-repeat: repeat !important;
 }
 
 .theme-blue cg-board {
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'><rect width='8' height='8' fill='%238ca2ad'/><path d='M0 0h1v1H0zm2 0h1v1H2zm4 0h1v1H4zm6 0h1v1H6zM1 1h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 2h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 3h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 4h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 5h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 6h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 7h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7z' fill='%23dee3e6'/></svg>") !important;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'><rect width='2' height='2' fill='%238ca2ad'/><rect x='0' y='0' width='1' height='1' fill='%23dee3e6'/><rect x='1' y='1' width='1' height='1' fill='%23dee3e6'/></svg>") !important;
+  background-size: 25% 25% !important;
+  background-repeat: repeat !important;
 }
 
 .theme-slate cg-board {
-  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8' shape-rendering='crispEdges'><rect width='8' height='8' fill='%234f565d'/><path d='M0 0h1v1H0zm2 0h1v1H2zm4 0h1v1H4zm6 0h1v1H6zM1 1h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 2h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 3h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 4h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 5h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7zM0 6h1v1H0zm2 0h1v1H2zm2 0h1v1H4zm2 0h1v1H6zM1 7h1v1H1zm2 0h1v1H3zm2 0h1v1H5zm2 0h1v1H7z' fill='%238c949c'/></svg>") !important;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2' shape-rendering='crispEdges'><rect width='2' height='2' fill='%234f565d'/><rect x='0' y='0' width='1' height='1' fill='%238c949c'/><rect x='1' y='1' width='1' height='1' fill='%238c949c'/></svg>") !important;
+  background-size: 25% 25% !important;
+  background-repeat: repeat !important;
 }
 
 .hide-coords coords {
@@ -348,7 +356,7 @@ body {
   transition: width 0.25s ease;
 }
 
-/* ---------- Lower Panel ---------- */
+/* ---------- Upper Panel (above board, pushes board into thumb zone) ---------- */
 .panel {
   display: flex;
   flex-direction: column;
@@ -357,13 +365,40 @@ body {
   background: var(--bg);
 }
 
+/* Ergonomic lower strip beneath board (matches Lichess mobile player bar height) */
+.lower-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 52px;
+  padding: 0 12px;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.lower-strip .branch-bar {
+  width: 100%;
+  background: transparent;
+  border-top: none;
+  padding: 0;
+}
+
+.turn-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
 /* Practice Panel */
 .practice-panel {
   display: flex;
   flex-direction: column;
   flex: 1;
   justify-content: space-between;
-  padding: 12px 14px 8px;
+  padding: 10px 14px 10px;
 }
 
 .practice-meta {
