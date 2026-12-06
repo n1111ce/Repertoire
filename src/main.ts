@@ -45,7 +45,15 @@ import {
   saveCard,
   saveRepertoire,
   saveSettings,
+  saveSolvedEndgames,
 } from './store/db';
+import {
+  ENDGAME_DRILLS,
+  type EndgameCategory,
+  type EndgameDrill,
+  type EndgameGoal,
+} from './chess/endgames';
+import { evaluateEndgame, findBestEndgameMove } from './chess/endgameAi';
 import { playSound, triggerHaptic } from './audio/sound';
 import { ICONS } from './ui/icons';
 import {
@@ -92,8 +100,20 @@ interface AppState {
   showingHint: boolean;
   locked: boolean;
 
+  // Endgame state
+  solvedEndgames: string[];
+  endgameDrill: EndgameDrill;
+  endgameFen: string;
+  endgameHistory: Array<{ fen: string; lastMove?: [Key, Key]; userMoves: number }>;
+  endgameLastMove: [Key, Key] | undefined;
+  endgameUserMoves: number;
+  endgameStatus: 'playing' | 'won' | 'failed';
+  endgameMessage: string;
+  endgameHintShapes: DrawShape[];
+  endgameThinking: boolean;
+
   // Overlays
-  modal: 'none' | 'repertoires' | 'newRep' | 'importPgn' | 'settings';
+  modal: 'none' | 'repertoires' | 'newRep' | 'importPgn' | 'settings' | 'endgames' | 'customFen';
   pendingPromo: PendingPromotion | null;
   toastText: string | null;
   updateStatus: string;
@@ -117,6 +137,17 @@ const state: AppState = {
   currentMistakes: 0,
   showingHint: false,
   locked: false,
+
+  solvedEndgames: [],
+  endgameDrill: ENDGAME_DRILLS[0],
+  endgameFen: ENDGAME_DRILLS[0].fen,
+  endgameHistory: [],
+  endgameLastMove: undefined,
+  endgameUserMoves: 0,
+  endgameStatus: 'playing',
+  endgameMessage: '',
+  endgameHintShapes: [],
+  endgameThinking: false,
 
   modal: 'none',
   pendingPromo: null,
@@ -163,6 +194,7 @@ function flashFeedback(kind: 'correct' | 'wrong', label: string): void {
 }
 
 function boardOrientation(): Side {
+  if (state.mode === 'endgame') return state.endgameDrill.side;
   return activeRep()?.color ?? 'white';
 }
 
@@ -424,6 +456,210 @@ function goBuildNode(nodeId: string): void {
   renderPanel();
 }
 
+/* ---------- Endgame Engine ---------- */
+
+function startEndgameDrill(drill: EndgameDrill): void {
+  state.endgameDrill = drill;
+  state.endgameFen = drill.fen;
+  state.endgameHistory = [];
+  state.endgameLastMove = undefined;
+  state.endgameUserMoves = 0;
+  state.endgameStatus = 'playing';
+  state.endgameMessage = '';
+  state.endgameHintShapes = [];
+  state.endgameThinking = false;
+  state.locked = false;
+
+  renderAll();
+
+  // If it's the opponent's turn in the starting FEN, let AI move first
+  if (fenTurn(state.endgameFen) !== drill.side) {
+    triggerEndgameAiReply();
+  }
+}
+
+function nextEndgameDrill(): void {
+  const idx = ENDGAME_DRILLS.findIndex((d) => d.id === state.endgameDrill.id);
+  const next = ENDGAME_DRILLS[(idx + 1) % ENDGAME_DRILLS.length];
+  startEndgameDrill(next);
+}
+
+async function markEndgameSolved(id: string): Promise<void> {
+  if (!state.solvedEndgames.includes(id)) {
+    state.solvedEndgames.push(id);
+    await saveSolvedEndgames(state.solvedEndgames);
+  }
+}
+
+function evaluateEndgameOutcome(chess: Chess): boolean {
+  const drill = state.endgameDrill;
+  const userTurnChar = drill.side === 'white' ? 'w' : 'b';
+
+  if (chess.isCheckmate()) {
+    const userWon = chess.turn() !== userTurnChar;
+    if (userWon) {
+      state.endgameStatus = 'won';
+      state.endgameMessage = 'Checkmate!';
+      playSound('correct', state.settings.soundEnabled);
+      triggerHaptic('success', state.settings.hapticsEnabled);
+      flashFeedback('correct', 'Checkmate!');
+      void markEndgameSolved(drill.id);
+    } else {
+      state.endgameStatus = 'failed';
+      state.endgameMessage = 'Checkmated — try again';
+      playSound('wrong', state.settings.soundEnabled);
+      triggerHaptic('error', state.settings.hapticsEnabled);
+      flashFeedback('wrong', 'Checkmated');
+    }
+    return true;
+  }
+
+  if (chess.isStalemate() || chess.isDraw() || chess.isInsufficientMaterial()) {
+    if (drill.goal === 'draw') {
+      state.endgameStatus = 'won';
+      state.endgameMessage = chess.isStalemate() ? 'Stalemate — Draw held!' : 'Draw held!';
+      playSound('correct', state.settings.soundEnabled);
+      triggerHaptic('success', state.settings.hapticsEnabled);
+      flashFeedback('correct', 'Draw held');
+      void markEndgameSolved(drill.id);
+    } else {
+      state.endgameStatus = 'failed';
+      state.endgameMessage = chess.isStalemate() ? 'Stalemate — try again' : 'Draw — try again';
+      playSound('wrong', state.settings.soundEnabled);
+      triggerHaptic('error', state.settings.hapticsEnabled);
+      flashFeedback('wrong', chess.isStalemate() ? 'Stalemate' : 'Draw');
+    }
+    return true;
+  }
+
+  // For 'draw' drills: surviving targetMoves without being in a completely lost position counts as solved
+  if (drill.goal === 'draw' && drill.targetMoves && state.endgameUserMoves >= drill.targetMoves) {
+    const evalWhite = evaluateEndgame(chess);
+    const userEval = drill.side === 'white' ? evalWhite : -evalWhite;
+    if (userEval > -450) {
+      state.endgameStatus = 'won';
+      state.endgameMessage = `Held the draw for ${drill.targetMoves} moves!`;
+      playSound('correct', state.settings.soundEnabled);
+      triggerHaptic('success', state.settings.hapticsEnabled);
+      flashFeedback('correct', 'Draw held');
+      void markEndgameSolved(drill.id);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function triggerEndgameAiReply(): void {
+  const drillId = state.endgameDrill.id;
+  state.endgameThinking = true;
+  state.locked = true;
+  renderPanel();
+
+  window.setTimeout(() => {
+    if (
+      state.mode !== 'endgame' ||
+      state.endgameDrill.id !== drillId ||
+      state.endgameStatus !== 'playing'
+    ) {
+      return;
+    }
+
+    const aiMove = findBestEndgameMove(state.endgameFen, 4);
+    state.endgameThinking = false;
+    state.locked = false;
+
+    if (!aiMove) {
+      renderAll();
+      return;
+    }
+
+    const chess = new Chess(state.endgameFen);
+    chess.move(aiMove);
+    state.endgameFen = chess.fen();
+    state.endgameLastMove = [aiMove.from as Key, aiMove.to as Key];
+    state.endgameHintShapes = [];
+
+    const soundKind = aiMove.san.includes('+')
+      ? 'check'
+      : aiMove.san.includes('x')
+        ? 'capture'
+        : 'move';
+    playSound(soundKind, state.settings.soundEnabled);
+
+    evaluateEndgameOutcome(chess);
+    renderAll();
+  }, 220);
+}
+
+function handleEndgameMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'): void {
+  if (state.locked || state.endgameStatus !== 'playing') return;
+
+  const chess = new Chess(state.endgameFen);
+  let played;
+  try {
+    played = chess.move({ from, to, promotion });
+  } catch {
+    syncBoard();
+    return;
+  }
+  if (!played) {
+    syncBoard();
+    return;
+  }
+
+  state.endgameHistory.push({
+    fen: state.endgameFen,
+    lastMove: state.endgameLastMove,
+    userMoves: state.endgameUserMoves,
+  });
+
+  state.endgameFen = chess.fen();
+  state.endgameLastMove = [from, to];
+  state.endgameUserMoves++;
+  state.endgameHintShapes = [];
+
+  const soundKind = played.san.includes('+')
+    ? 'check'
+    : played.san.includes('x')
+      ? 'capture'
+      : 'move';
+  playSound(soundKind, state.settings.soundEnabled);
+  triggerHaptic('light', state.settings.hapticsEnabled);
+
+  const finished = evaluateEndgameOutcome(chess);
+  renderAll();
+
+  if (!finished) {
+    triggerEndgameAiReply();
+  }
+}
+
+function undoEndgameMove(): void {
+  if (state.endgameHistory.length === 0) return;
+  const prev = state.endgameHistory.pop()!;
+  state.endgameFen = prev.fen;
+  state.endgameLastMove = prev.lastMove;
+  state.endgameUserMoves = prev.userMoves;
+  state.endgameStatus = 'playing';
+  state.endgameMessage = '';
+  state.endgameHintShapes = [];
+  state.endgameThinking = false;
+  state.locked = false;
+  renderAll();
+}
+
+function showEndgameHint(): void {
+  if (state.endgameStatus !== 'playing' || state.endgameThinking) return;
+  const best = findBestEndgameMove(state.endgameFen, 4);
+  if (!best) return;
+  state.endgameHintShapes = [
+    { orig: best.from as Key, dest: best.to as Key, brush: 'green' },
+  ];
+  triggerHaptic('light', state.settings.hapticsEnabled);
+  syncBoard();
+}
+
 /* ---------- Chessground Sync ---------- */
 
 function toCgShapes(shapes?: SavedShape[]): DrawShape[] {
@@ -436,6 +672,16 @@ function toCgShapes(shapes?: SavedShape[]): DrawShape[] {
 }
 
 function onBoardMove(orig: Key, dest: Key): void {
+  if (state.mode === 'endgame') {
+    if (isPromotionMove(state.endgameFen, orig, dest)) {
+      state.pendingPromo = { from: orig, to: dest };
+      renderOverlayParts();
+      return;
+    }
+    handleEndgameMove(orig, dest);
+    return;
+  }
+
   const rep = activeRep();
   if (!rep) return;
   const nodeId = state.mode === 'build' ? state.currentNodeId : currentPracticeNodeId();
@@ -457,6 +703,34 @@ function onBoardMove(orig: Key, dest: Key): void {
 
 function syncBoard(): void {
   if (!cg) return;
+
+  if (state.mode === 'endgame') {
+    const turn = fenTurn(state.endgameFen);
+    const canMove =
+      state.endgameStatus === 'playing' &&
+      !state.endgameThinking &&
+      turn === state.endgameDrill.side;
+
+    cg.set({
+      fen: state.endgameFen,
+      orientation: boardOrientation(),
+      turnColor: turn,
+      lastMove: state.endgameLastMove,
+      check: isInCheck(state.endgameFen),
+      movable: {
+        color: canMove ? state.endgameDrill.side : undefined,
+        free: false,
+        dests: canMove ? getLegalDests(state.endgameFen) : new Map(),
+      },
+      drawable: {
+        enabled: true,
+        shapes: [],
+        autoShapes: state.endgameHintShapes,
+      },
+    });
+    return;
+  }
+
   const rep = activeRep();
 
   if (!rep) {
@@ -645,12 +919,23 @@ function renderTopbar(): void {
   if (!el) return;
   const rep = activeRep();
   const stats = rep ? getRepertoireStats(rep, state.cards) : null;
+  const isEndgame = state.mode === 'endgame';
+  const drill = state.endgameDrill;
+  const drillSolved = state.solvedEndgames.includes(drill.id);
 
   el.innerHTML = `
-    <button class="rep-trigger" id="btn-open-reps" aria-label="Switch repertoire">
-      <span class="side-dot ${rep ? rep.color : 'white'}"></span>
-      <span class="rep-name">${rep ? esc(rep.name) : 'No Repertoire'}</span>
-      ${stats ? `<span class="due-pill ${stats.due === 0 ? 'zero' : ''}">${stats.due}</span>` : ''}
+    <button class="rep-trigger" id="btn-open-reps" aria-label="${isEndgame ? 'Switch endgame drill' : 'Switch repertoire'}">
+      <span class="side-dot ${isEndgame ? drill.side : rep ? rep.color : 'white'}"></span>
+      <span class="rep-name">${isEndgame ? esc(drill.name) : rep ? esc(rep.name) : 'No Repertoire'}</span>
+      ${
+        isEndgame
+          ? drillSolved
+            ? `<span class="solved-check"><span class="ico">${ICONS.check}</span></span>`
+            : ''
+          : stats
+            ? `<span class="due-pill ${stats.due === 0 ? 'zero' : ''}">${stats.due}</span>`
+            : ''
+      }
       <span class="ico">${ICONS.chevronDown}</span>
     </button>
 
@@ -661,6 +946,9 @@ function renderTopbar(): void {
       <button class="mode-btn build ${state.mode === 'build' ? 'active' : ''}" id="btn-mode-build" title="Build">
         <span class="ico">${ICONS.book}</span>
       </button>
+      <button class="mode-btn endgame ${state.mode === 'endgame' ? 'active' : ''}" id="btn-mode-endgame" title="Endgames">
+        <span class="ico">${ICONS.crown}</span>
+      </button>
     </div>
 
     <button class="icon-btn" id="btn-settings" aria-label="Settings">
@@ -669,7 +957,7 @@ function renderTopbar(): void {
   `;
 
   document.getElementById('btn-open-reps')?.addEventListener('click', () => {
-    state.modal = 'repertoires';
+    state.modal = state.mode === 'endgame' ? 'endgames' : 'repertoires';
     renderOverlayParts();
   });
 
@@ -689,6 +977,12 @@ function renderTopbar(): void {
     renderAll();
   });
 
+  document.getElementById('btn-mode-endgame')?.addEventListener('click', () => {
+    if (state.mode === 'endgame') return;
+    state.mode = 'endgame';
+    startEndgameDrill(state.endgameDrill);
+  });
+
   document.getElementById('btn-settings')?.addEventListener('click', () => {
     state.modal = 'settings';
     renderOverlayParts();
@@ -701,6 +995,98 @@ function renderPanel(): void {
   const actionBar = document.getElementById('action-bar');
   const progressFill = document.getElementById('progress-fill');
   if (!panel || !lowerStrip || !actionBar) return;
+
+  if (state.mode === 'endgame') {
+    const drill = state.endgameDrill;
+    const solvedCount = state.solvedEndgames.filter((id) =>
+      ENDGAME_DRILLS.some((d) => d.id === id)
+    ).length;
+    const pct = Math.round((solvedCount / ENDGAME_DRILLS.length) * 100);
+    if (progressFill) progressFill.style.width = `${pct}%`;
+
+    const goalText =
+      drill.goal === 'mate'
+        ? 'Checkmate'
+        : drill.goal === 'draw'
+          ? 'Hold Draw'
+          : 'Win';
+
+    let centerHtml = '';
+    if (state.endgameStatus === 'won') {
+      centerHtml = `
+        <div class="done-state">
+          <div class="done-icon"><span class="ico">${ICONS.check}</span></div>
+          <div class="done-title">${esc(state.endgameMessage)}</div>
+          <div class="row">
+            <button class="btn" id="btn-eg-retry">Replay</button>
+            <button class="btn btn-primary" id="btn-eg-next">Next Drill</button>
+          </div>
+        </div>
+      `;
+    } else if (state.endgameStatus === 'failed') {
+      centerHtml = `
+        <div class="done-state">
+          <div class="done-title" style="color:#e06666;">${esc(state.endgameMessage)}</div>
+          <div class="row">
+            <button class="btn" id="btn-eg-undo-fail">Undo</button>
+            <button class="btn btn-primary" id="btn-eg-retry">Retry</button>
+          </div>
+        </div>
+      `;
+    } else {
+      centerHtml = `<div class="endgame-tip">${esc(drill.tip)}</div>`;
+    }
+
+    const moveLabel =
+      drill.goal === 'draw' && drill.targetMoves
+        ? `${state.endgameUserMoves}/${drill.targetMoves}`
+        : `Move ${state.endgameUserMoves + 1}`;
+
+    panel.innerHTML = `
+      <div class="practice-panel">
+        <div class="practice-meta">
+          <div class="stat-chips">
+            <span class="stat-chip accent">${goalText}</span>
+            <span class="stat-chip">${moveLabel}</span>
+          </div>
+          <span class="stat-chip">${solvedCount}/${ENDGAME_DRILLS.length}</span>
+        </div>
+        <div class="practice-center">${centerHtml}</div>
+      </div>
+    `;
+
+    lowerStrip.innerHTML =
+      state.endgameStatus === 'playing'
+        ? `<span class="turn-hint"><span class="side-dot ${drill.side}"></span>${state.endgameThinking ? 'Opponent thinking…' : 'Your move'}</span>`
+        : `<span class="turn-hint">${esc(state.endgameMessage)}</span>`;
+
+    actionBar.innerHTML = `
+      <button class="icon-btn" id="btn-eg-hint" title="Hint" ${state.endgameStatus !== 'playing' || state.endgameThinking ? 'disabled' : ''}>
+        <span class="ico">${ICONS.hint}</span>
+      </button>
+      <button class="icon-btn" id="btn-eg-undo" title="Undo" ${state.endgameHistory.length === 0 ? 'disabled' : ''}>
+        <span class="ico">${ICONS.undo}</span>
+      </button>
+      <button class="icon-btn" id="btn-eg-restart" title="Restart">
+        <span class="ico">${ICONS.refresh}</span>
+      </button>
+      <button class="icon-btn" id="btn-eg-list" title="All Endgames">
+        <span class="ico">${ICONS.menu}</span>
+      </button>
+    `;
+
+    document.getElementById('btn-eg-hint')?.addEventListener('click', showEndgameHint);
+    document.getElementById('btn-eg-undo')?.addEventListener('click', undoEndgameMove);
+    document.getElementById('btn-eg-undo-fail')?.addEventListener('click', undoEndgameMove);
+    document.getElementById('btn-eg-restart')?.addEventListener('click', () => startEndgameDrill(drill));
+    document.getElementById('btn-eg-retry')?.addEventListener('click', () => startEndgameDrill(drill));
+    document.getElementById('btn-eg-next')?.addEventListener('click', nextEndgameDrill);
+    document.getElementById('btn-eg-list')?.addEventListener('click', () => {
+      state.modal = 'endgames';
+      renderOverlayParts();
+    });
+    return;
+  }
 
   const rep = activeRep();
   if (!rep) {
@@ -1158,6 +1544,86 @@ function renderOverlayParts(): void {
     `;
   }
 
+  // Endgames Sheet
+  if (state.modal === 'endgames') {
+    const categories: EndgameCategory[] = ['Checkmates', 'Pawn Endgames', 'Rook Endgames'];
+    const sections = categories
+      .map((cat) => {
+        const items = ENDGAME_DRILLS.filter((d) => d.category === cat);
+        const rows = items
+          .map((d) => {
+            const solved = state.solvedEndgames.includes(d.id);
+            const active = state.endgameDrill.id === d.id;
+            const goalLabel = d.goal === 'mate' ? 'Mate' : d.goal === 'draw' ? 'Draw' : 'Win';
+            return `
+              <div class="rep-row ${active ? 'active' : ''}" data-select-eg="${d.id}">
+                <span class="side-dot ${d.side}"></span>
+                <div class="rep-row-main">
+                  <div class="rep-row-name">${esc(d.name)}</div>
+                </div>
+                <span class="goal-tag">${goalLabel}</span>
+                ${solved ? `<span class="solved-check"><span class="ico">${ICONS.check}</span></span>` : ''}
+              </div>
+            `;
+          })
+          .join('');
+        return `<div class="cat-label">${cat}</div>${rows}`;
+      })
+      .join('');
+
+    html += `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="sheet">
+          <div class="sheet-header">
+            <span class="sheet-title">Endgames</span>
+            <button class="icon-btn" id="btn-close-modal"><span class="ico">${ICONS.close}</span></button>
+          </div>
+          <div class="sheet-body">
+            ${sections}
+            <button class="btn" style="margin-top:6px;" id="btn-open-custom-fen">
+              <span class="ico">${ICONS.plus}</span> Custom FEN
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Custom FEN Sheet
+  if (state.modal === 'customFen') {
+    html += `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="sheet">
+          <div class="sheet-header">
+            <span class="sheet-title">Custom Endgame FEN</span>
+            <button class="icon-btn" id="btn-close-modal"><span class="ico">${ICONS.close}</span></button>
+          </div>
+          <div class="sheet-body">
+            <div class="field">
+              <label>FEN</label>
+              <input class="input" id="custom-fen-input" placeholder="8/8/4k3/8/4P3/4K3/8/8 w - - 0 1" />
+            </div>
+            <div class="field">
+              <label>Play as</label>
+              <div class="seg-group">
+                <button class="seg-btn active" data-eg-side="white">White</button>
+                <button class="seg-btn" data-eg-side="black">Black</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Goal</label>
+              <div class="seg-group">
+                <button class="seg-btn active" data-eg-goal="win">Win</button>
+                <button class="seg-btn" data-eg-goal="draw">Hold Draw</button>
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btn-start-custom-fen">Practice Position</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   if (state.toastText) {
     html += `<div class="toast">${esc(state.toastText)}</div>`;
   }
@@ -1180,7 +1646,9 @@ function wireOverlayEvents(): void {
     const { from, to } = state.pendingPromo;
     state.pendingPromo = null;
     renderOverlayParts();
-    if (state.mode === 'build') {
+    if (state.mode === 'endgame') {
+      handleEndgameMove(from, to, promo);
+    } else if (state.mode === 'build') {
       void handleBuildMove(from, to, promo);
     } else {
       void handlePracticeMove(from, to, promo);
@@ -1407,6 +1875,65 @@ function wireOverlayEvents(): void {
     showToast('SRS progress reset');
     startPracticeSession('due');
   });
+
+  // Endgames Sheet
+  document.querySelectorAll<HTMLElement>('[data-select-eg]').forEach((row) => {
+    row.addEventListener('click', () => {
+      const drill = ENDGAME_DRILLS.find((d) => d.id === row.dataset.selectEg);
+      if (!drill) return;
+      state.mode = 'endgame';
+      state.modal = 'none';
+      startEndgameDrill(drill);
+    });
+  });
+
+  document.getElementById('btn-open-custom-fen')?.addEventListener('click', () => {
+    state.modal = 'customFen';
+    renderOverlayParts();
+    document.getElementById('custom-fen-input')?.focus();
+  });
+
+  // Custom FEN Sheet
+  let customSide: Side = 'white';
+  let customGoal: EndgameGoal = 'win';
+
+  document.querySelectorAll<HTMLButtonElement>('[data-eg-side]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      customSide = btn.dataset.egSide as Side;
+      document.querySelectorAll('[data-eg-side]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-eg-goal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      customGoal = btn.dataset.egGoal as EndgameGoal;
+      document.querySelectorAll('[data-eg-goal]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+    });
+  });
+
+  document.getElementById('btn-start-custom-fen')?.addEventListener('click', () => {
+    const fen = (document.getElementById('custom-fen-input') as HTMLInputElement | null)?.value.trim() || '';
+    try {
+      new Chess(fen);
+    } catch {
+      showToast('Invalid FEN');
+      return;
+    }
+    state.mode = 'endgame';
+    state.modal = 'none';
+    startEndgameDrill({
+      id: `custom-${Date.now()}`,
+      name: 'Custom Endgame',
+      category: 'Pawn Endgames',
+      fen,
+      side: customSide,
+      goal: customGoal,
+      tip: customGoal === 'draw' ? 'Hold the draw against accurate defense.' : 'Convert the position to checkmate.',
+      targetMoves: customGoal === 'draw' ? 12 : undefined,
+    });
+  });
 }
 
 /* ---------- Bootstrap ---------- */
@@ -1427,6 +1954,7 @@ async function boot(): Promise<void> {
   state.cards = data.cards;
   state.settings = data.settings;
   state.activeRepertoireId = data.activeRepertoireId;
+  state.solvedEndgames = data.solvedEndgames;
 
   renderShell();
   startPracticeSession('due');

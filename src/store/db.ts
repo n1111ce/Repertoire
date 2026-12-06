@@ -17,6 +17,7 @@ export interface AppDataSnapshot {
   cards: Record<string, SrsCard>;
   settings: AppSettings;
   activeRepertoireId: string | null;
+  solvedEndgames: string[];
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -68,7 +69,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
   try {
     const db = await openDb();
     const tx = db.transaction([STORE_REPS, STORE_CARDS, STORE_META], 'readonly');
-    const [reps, cardList, settingsRow, activeRow, initializedRow] = await Promise.all([
+    const [reps, cardList, settingsRow, activeRow, initializedRow, solvedRow] = await Promise.all([
       txPromise<Repertoire[]>(tx.objectStore(STORE_REPS).getAll()),
       txPromise<SrsCard[]>(tx.objectStore(STORE_CARDS).getAll()),
       txPromise<{ key: string; value: AppSettings } | undefined>(
@@ -79,6 +80,9 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       ),
       txPromise<{ key: string; value: boolean } | undefined>(
         tx.objectStore(STORE_META).get('initialized')
+      ),
+      txPromise<{ key: string; value: string[] } | undefined>(
+        tx.objectStore(STORE_META).get('solvedEndgames')
       ),
     ]);
     db.close();
@@ -107,7 +111,9 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
         ? activeRow.value
         : (repertoires[0]?.id ?? null);
 
-    return { repertoires, cards, settings, activeRepertoireId };
+    const solvedEndgames = Array.isArray(solvedRow?.value) ? solvedRow.value : [];
+
+    return { repertoires, cards, settings, activeRepertoireId, solvedEndgames };
   } catch {
     // Fallback if IndexedDB is unavailable
     const starters = createStarterRepertoires();
@@ -116,6 +122,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       cards: {},
       settings: { ...DEFAULT_SETTINGS },
       activeRepertoireId: starters[0]?.id ?? null,
+      solvedEndgames: [],
     };
   }
 }
@@ -172,4 +179,8 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
 
 export async function saveActiveRepertoireId(id: string | null): Promise<void> {
   await saveMeta('activeRepertoireId', id);
+}
+
+export async function saveSolvedEndgames(ids: string[]): Promise<void> {
+  await saveMeta('solvedEndgames', ids);
 }
