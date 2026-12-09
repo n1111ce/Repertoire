@@ -588,6 +588,8 @@ function addBalancedClutter(
 
     if (isMate && !chess.isCheckmate()) return null;
     if (!verifyMaterialRealizedAtEnd(fen, side, sanMoves, isMate)) return null;
+    // Invariant 5: Reject any board with an unintended hanging-piece capture shortcut on Move 1!
+    if (hasFreePieceCaptureShortcut(fen, sanMoves[0])) return null;
     return { fen, side, sanMoves };
   };
 
@@ -1753,10 +1755,10 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
-          const qFile = randInt(0, 2);
+          const qFile = randInt(0, 1);
           const pieces: PieceSpec[] = [
             ...buildBackRankShelter(6, [[qFile, 7], [4, 7]]),
-            { f: 4, r: 5, type: 'q', color: 'b' },
+            { f: 3, r: 6, type: 'q', color: 'b' },
             { f: qFile, r: 1, type: 'q', color: 'w' },
             { f: 4, r: 0, type: 'r', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
@@ -1768,7 +1770,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             pieces,
             [
               { from: [qFile, 1], to: [qFile, 7] },
-              { from: [4, 5], to: [4, 7] },
+              { from: [3, 6], to: [4, 7] },
               { from: [4, 0], to: [4, 7] },
             ],
             mirrorH,
@@ -1778,9 +1780,9 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           );
         },
         {
-          fen: '6k1/5ppp/4q3/8/2n5/8/1Q3PPP/4R1K1 w - - 0 1',
+          fen: '6k1/3q1ppp/8/8/8/8/Q4PPP/4R1K1 w - - 0 1',
           side: 'white',
-          moves: ['Qb8+', 'Qe8', 'Rxe8#'],
+          moves: ['Qa8+', 'Qe8', 'Rxe8#'],
         }
       );
     },
@@ -2145,6 +2147,37 @@ export function verifyMaterialRealizedAtEnd(
   return false;
 }
 
+/**
+ * Invariant 5 (No 1-Move Free-Piece Shortcuts):
+ * Rejects any position where an UNINTENDED capture on Move 1 (different from `plannedFirstSan`)
+ * immediately grabs a hanging piece (N/B/R/Q) or wins >= +170 cp (exchange / Queen-for-Rook)
+ * without needing the multi-move motif!
+ */
+export function hasFreePieceCaptureShortcut(fen: string, plannedFirstSan: string): boolean {
+  let chess: Chess;
+  try {
+    chess = new Chess(fen);
+  } catch {
+    return false;
+  }
+
+  const moves = chess.moves({ verbose: true });
+  for (const m of moves) {
+    if (!m.captured || m.san === plannedFirstSan) continue;
+    const capVal = PIECE_MAT[m.captured];
+    if (capVal < 200) continue; // ignore pawn captures
+
+    const attackerVal = PIECE_MAT[m.piece];
+    chess.move(m);
+    const oppRecaptures = chess.moves({ verbose: true }).filter((r) => r.to === m.to);
+    chess.undo();
+
+    if (oppRecaptures.length === 0) return true;
+    if (capVal - attackerVal >= 170) return true;
+  }
+  return false;
+}
+
 function formatPreEval(userCp: number): string {
   const rounded = Math.round(userCp / 10) / 10;
   if (Math.abs(rounded) < 0.05) return '0.0';
@@ -2166,11 +2199,12 @@ export function generateMotifById(
 }
 
 /**
- * Generates a motif AND proves all 4 invariants with Stockfish 19 NNUE:
+ * Generates a motif AND proves all 5 invariants with Stockfish 19 NNUE:
  *  1) Pre-blunder position has EQUAL MATERIAL (|matDiff| <= 110 cp) and is ENGINE-BALANCED (|eval| <= 1.3).
  *  2) Opponent's animated move is a genuine blunder (not engine best move), creating a winning tactic.
  *  3) Every in-between user move in the sequence is engine-evaluated as decisively advantageous.
  *  4) Material advantage (or checkmate) is ONLY realized on the very last move of the sequence.
+ *  5) No unintended 1-move hanging-piece capture shortcut bypasses the motif.
  */
 export async function generateStockfishVerifiedMotif(
   recipeId: string,
@@ -2187,6 +2221,11 @@ export async function generateStockfishVerifiedMotif(
 
     // Invariant 4: Material advantage (or checkmate) realized ONLY on the last move!
     if (!verifyMaterialRealizedAtEnd(cand.fen, cand.side, cand.moves, Boolean(cand.isMate))) {
+      continue;
+    }
+
+    // Invariant 5: No 1-move free-piece capture shortcut bypassing the motif!
+    if (hasFreePieceCaptureShortcut(cand.fen, cand.moves[0])) {
       continue;
     }
 

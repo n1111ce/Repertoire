@@ -48,6 +48,9 @@ Every generated puzzle must pass all four invariants before being shown to the p
    - During all intermediate moves (after opponent replies), no material advantage is pocketed early (`netGain <= 100 cp`; sacrifices with `netGain < 0` are ideal).
    - On the **very last move** of the sequence, the player either delivers **checkmate** or physically captures the decisive material (`netGain >= +100 cp` and final-move gain `>= +200 cp`).
 
+5. **No Unintended 1-Move Free-Piece Shortcuts (`hasFreePieceCaptureShortcut`):**
+   - Reject any generated position where a legal capture on Move 1 (other than the motif's planned first move) grabs a hanging enemy piece (`N`/`B`/`R`/`Q`) or wins `>= +170 cp` (e.g. Rook takes Queen) in 1 move and bypasses the multi-move motif.
+
 ---
 
 ## 4. Latency & UX Principles
