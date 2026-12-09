@@ -1,59 +1,42 @@
 # Procedural Chess Motif Engine — Best-Practice Playbook
 
-This document defines the architectural standards and hard invariants for generating chess tactical motif puzzles in **Repertoire**. The goal is **maximum creative variety** (infinite, non-repeating, human-realistic positions) combined with **zero unsound or trivial puzzles**.
+This document defines the unified architectural standard for generating tactical motif puzzles in **Repertoire**. The goal is **maximum creative variety** (infinite, non-repeating, human-realistic positions) combined with **zero unsound, shortcuttable, or pre-won puzzles**.
 
 ---
 
 ## 1. Core Philosophy: Recipes, Not Stored Boards
 - **Never store and reuse static puzzle boards.** Store only *motif recipes* (geometric relationships + tactical goal) and synthesize fresh positions procedurally.
-- **Abstract Blocked-Square Slots (`pickAbstractBlocker`):** Whenever a motif needs a blocked escape square (e.g. back-rank shelter, smothered/Arabian/Boden net), fill it with any valid blocker piece type (`p`, `n`, `b`, `r`) that does not illegally attack key tactical squares.
+- **Abstract Blocked-Square Slots (`pickAbstractBlocker`):** Whenever a motif needs a blocked escape square, fill it with any valid blocker piece type (`p`, `n`, `b`, `r`) that does not illegally attack key tactical squares.
 - **Retrograde Generation ("Walk Backwards"):** Place the final checkmate or tactical net first, then walk attacking pieces backwards along clear rays or knight jumps (`retrogradeOrigins`) to randomize origin squares across the entire board.
 - **Full Board Symmetry:** Apply random horizontal mirroring (`mirrorH`) and color flipping (`flipColor`) so every motif is trained from both sides and both wings.
 
 ---
 
-## 2. True Difficulty Scaling (`L1` / `L2` / `L3`)
-Difficulty must scale **calculation depth (forcing prelude moves)**, not just board clutter:
-- **`L1` (Direct Pattern):** Spot the motif immediately after the opponent's blunder (1 user move for mate-in-1, 2 user moves for fork/skewer + capture).
-- **`L2` (+1 Forcing Prelude):** Prepend **1 forcing prelude move** before the motif triggers (e.g. a **Decoy Sacrifice** or **King-Drive Check** → forced reply → motif → final capture/mate).
-- **`L3` (+2 Forcing Preludes):** Prepend **2 forcing prelude moves** (or deep 3–4 user-move mating combinations) so the motif is hidden 2–3 moves deep behind checks, decoys, or clearances.
+## 2. Unified $N$-Move Retrograde Pipeline
+The same recursive algorithm powers all difficulty levels (`L1` = 1–2 user moves, `L2` = +1 forcing prelude, `L3` = +2 forcing preludes):
 
-### Universal Retrograde Prelude Engine
-To preserve maximum creativity across all motifs without hardcoding rigid level scripts, preludes are synthesized retrogradely from the core motif:
-1. **Decoy / Attraction Sacrifice:** Walk the enemy King backwards 1 square, place a sacrificing piece (`R`, `B`, or `Q`) on a retrograde ray that checks the King on the motif square; capturing the sacrifice restores the exact core motif while leaving the player temporarily down material until the final move.
-2. **King-Drive Check:** Walk the enemy King backwards 1 square and introduce a checking piece (`R`, `B`, `Q`, or `N`) that drives the King straight onto the motif square with tempo.
-
----
-
-## 3. The Four Hard Puzzle Invariants (Stockfish 19 NNUE Verified)
-Every generated puzzle must pass all four invariants before being shown to the player:
-
-1. **Equal Material & Balanced Pre-Blunder Position:**
-   - Standard piece caps enforced (`max 1 Q, 2 R, 2 B, 2 N, 8 P` per side — no 3-rook boards).
-   - Material difference before the blunder is equal (`|matDiff| <= 110 cp`).
-   - Neither king is in check in `preBlunderFen` (calm, legal position).
-   - Stockfish 19 evaluates `preBlunderFen` as **balanced** (`|eval| <= 1.3`, no forced mate for either side).
-
-2. **Genuine Animated Opponent Blunder:**
-   - Synthesized by walking a **non-king opponent piece** (`R`, `Q`, `B`, `N`, `P`) backwards 1 legal half-move (prioritizing pieces that abandoned a defense, unblocked a ray, or walked into the tactic; king moves only as a last resort).
-   - Verified not to be Stockfish's best move.
-   - Animates smoothly on the board before unlocking the user's pieces.
-
-3. **Engine-Evaluated Advantageous In-Between Moves:**
-   - After the blunder, Stockfish 19 confirms the position is decisively winning (`Mate` or `>= +2.8`).
-   - After **every intermediate user move** in the sequence, Stockfish 19 confirms the player still maintains a decisive advantage (`Mate` or `>= +2.5`).
-   - For mating motifs, **every** legal opponent reply is checked to ensure no escape exists.
-
-4. **Material Advantage Realized Only on the Last Move:**
-   - During all intermediate moves (after opponent replies), no material advantage is pocketed early (`netGain <= 100 cp`; sacrifices with `netGain < 0` are ideal).
-   - On the **very last move** of the sequence, the player either delivers **checkmate** or physically captures the decisive material (`netGain >= +100 cp` and final-move gain `>= +200 cp`).
-
-5. **No Unintended 1-Move Free-Piece Shortcuts (`hasFreePieceCaptureShortcut`):**
-   - Reject any generated position where a legal capture on Move 1 (other than the motif's planned first move) grabs a hanging enemy piece (`N`/`B`/`R`/`Q`) or wins `>= +170 cp` (e.g. Rook takes Queen) in 1 move and bypasses the multi-move motif.
+1. **Stage 1 — Abstract Motif Core ($P_0$):**
+   Build the core motif geometry with maximum abstraction.
+2. **Stage 2 — Equal-Material Board Population:**
+   Add realistic middlegame pieces with standard chess caps (`max 1 Q, 2 R, 2 B, 2 N, 8 P` per side) and equal material (`|matDiff| <= 110 cp`).
+3. **Stage 3 — Engine Uniqueness Gate (`bestMove === motifMove`):**
+   Ask Stockfish 19 NNUE for the best move in $P_0$.
+   - If Stockfish's best move is **not** the motif move (excluding equivalent mate-in-1 transpositions) → **reject and restart**.
+   - This single gate automatically eliminates hanging-piece shortcuts, accidental faster mates, and weak motifs without narrowing board creativity.
+4. **Stage 4 — Retrograde Depth Expansion (repeat $N - 1$ times for `L2`/`L3`):**
+   Step backwards **2 plies (1 full move: opponent's forced reply + your forcing prelude)** via the **Universal Retrograde Prelude Engine** (Decoy/Attraction Sacrifice or King-Drive Check) to reach $P_k$:
+   - Material is still equal (or temporarily sacrificed — advantage is **not** pocketed early).
+   - Stockfish 19 confirms $P_k$ is decisively winning (`Mate` or `>= +2.8`) AND **`bestMove(P_k) === preludeMove`** leading cleanly into $P_{k-1}$.
+   - Material advantage (or checkmate) is **only realized on the very last move** (`verifyMaterialRealizedAtEnd`).
+5. **Stage 5 — The 2-Ply Equal-Eval Baseline (Proof of a Calm Game Before the Blunder):**
+   From the start of the puzzle ($P_{N-1}$), step backwards **2 plies** (1 full move):
+   - **1 ply back ($P_{\text{before}}$, opponent to move):** equal material, neither king in check, non-king blunder preferred, Stockfish eval balanced (`|eval| <= 1.3`, no mate), and `blunderMove !== bestMove`.
+   - **2 plies back ($P_{\text{baseline}}$, your turn before that):** equal material, neither king in check, Stockfish eval **also balanced** (`|eval| <= 1.4`, no mate).
+   - Proves both that the opponent's animated move was a genuine blunder **and** that you were not already winning a move earlier.
 
 ---
 
-## 4. Latency & UX Principles
-- **0ms Background Prefetch:** While the player solves the current puzzle, Stockfish 19 builds and verifies the next puzzle in the background so tapping **Next Example** is instantaneous.
-- **Lichess-Clean Presentation:** Show the balanced pre-blunder eval (`0.0 → ?`) without spoiling the exact mate depth, animate the blunder (`after Re4?`), and reveal the full swing (`0.0 → +8.6` or `0.0 → M3`) upon completion.
-- **Accept Alternate Winning Lines:** If the player finds a different move that Stockfish 19 confirms is equally winning, play out Stockfish's best defense until the player physically converts the material advantage or delivers checkmate.
+## 3. Latency & UX Principles
+- **Animated Blunder First:** Lock the board on $P_{\text{before}}$, smoothly animate the opponent's blunder move with sound and highlighted squares (`after <move>?`), then unlock for the user.
+- **0ms Background Prefetch:** While the player solves the current puzzle, Stockfish 19 runs the full 5-stage pipeline for the next puzzle in the background so tapping **Next Example** is instant.
+- **Lichess-Clean Presentation:** Show the balanced pre-blunder eval (`0.0 → ?`) while solving, and reveal the full swing (`0.0 → +8.6` or `0.0 → M3`) upon completion.

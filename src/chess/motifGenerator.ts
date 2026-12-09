@@ -2198,39 +2198,79 @@ export function generateMotifById(
   return motif;
 }
 
+function uciMatchesPlanned(
+  fen: string,
+  expectedSan: string,
+  engineBestUci: string | null,
+  allowMateIn1Transpose = true
+): boolean {
+  if (!engineBestUci) return false;
+  let chess: Chess;
+  try {
+    chess = new Chess(fen);
+  } catch {
+    return false;
+  }
+  let expected;
+  try {
+    expected = chess.move(expectedSan);
+  } catch {
+    return false;
+  }
+  if (!expected) return false;
+  const expectedUci = `${expected.from}${expected.to}${expected.promotion ?? ''}`;
+  if (engineBestUci === expectedUci) return true;
+
+  // Allow equivalent mate-in-1 transpositions (e.g. Ra8# vs Rb8#)
+  if (allowMateIn1Transpose && expectedSan.endsWith('#')) {
+    const probe = new Chess(fen);
+    try {
+      const from = engineBestUci.slice(0, 2);
+      const to = engineBestUci.slice(2, 4);
+      const promotion = engineBestUci.length > 4 ? engineBestUci[4] : undefined;
+      probe.move({ from, to, promotion });
+      if (probe.isCheckmate()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /**
- * Generates a motif AND proves all 5 invariants with Stockfish 19 NNUE:
- *  1) Pre-blunder position has EQUAL MATERIAL (|matDiff| <= 110 cp) and is ENGINE-BALANCED (|eval| <= 1.3).
- *  2) Opponent's animated move is a genuine blunder (not engine best move), creating a winning tactic.
- *  3) Every in-between user move in the sequence is engine-evaluated as decisively advantageous.
- *  4) Material advantage (or checkmate) is ONLY realized on the very last move of the sequence.
- *  5) No unintended 1-move hanging-piece capture shortcut bypasses the motif.
+ * Unified N-Move Retrograde Pipeline verified live by Stockfish 19 NNUE:
+ *  Stage 1-2: Abstract motif core + equal-material population (|matDiff| <= 110 cp).
+ *  Stage 3-4: Engine Uniqueness Gate (`bestMove === motifMove`) on EVERY user turn in the
+ *             sequence (prelude moves P_k down to the core motif P_0), with material
+ *             advantage or checkmate realized ONLY on the very last move.
+ *  Stage 5:   2-Ply Equal-Eval Baseline — proves BOTH 1 ply back (P_before, opponent to move)
+ *             AND 2 plies back (P_baseline, user's prior turn) are calm and Stockfish-equal!
  */
 export async function generateStockfishVerifiedMotif(
   recipeId: string,
   difficulty: MotifDifficulty = 1
 ): Promise<GeneratedMotif> {
   let bestFallback: GeneratedMotif = generateMotifById(recipeId, difficulty);
-  let bestFallbackPreAbsCp = Infinity;
+  let bestFallbackScore = Infinity;
 
-  for (let attempt = 0; attempt < 9; attempt++) {
+  for (let attempt = 0; attempt < 12; attempt++) {
     const cand = attempt === 0 ? bestFallback : generateMotifById(recipeId, difficulty);
 
-    // Invariant 1a: Equal material before the tactic starts
+    // Stage 2: Equal material before the tactic starts
     if (Math.abs(fenMatForSide(cand.fen, cand.side)) > 110) continue;
 
-    // Invariant 4: Material advantage (or checkmate) realized ONLY on the last move!
+    // Stage 4a: Material advantage (or checkmate) realized ONLY on the last move
     if (!verifyMaterialRealizedAtEnd(cand.fen, cand.side, cand.moves, Boolean(cand.isMate))) {
       continue;
     }
 
-    // Invariant 5: No 1-move free-piece capture shortcut bypassing the motif!
+    // Fast static shortcut guard before calling Stockfish
     if (hasFreePieceCaptureShortcut(cand.fen, cand.moves[0])) {
       continue;
     }
 
-    // Invariant 2: After opponent's blunder, position must be decisively winning for us
-    const evAfter = await stockfish.analyze(cand.fen, { depth: 10, movetimeMs: 130 });
+    // Stage 3: Engine Uniqueness Gate on P_{N-1} (must be winning AND bestMove === motifMove!)
+    const evAfter = await stockfish.analyze(cand.fen, { depth: 10, movetimeMs: 120 });
     if (evAfter.engine !== 'stockfish-19') {
       return cand;
     }
@@ -2240,35 +2280,33 @@ export async function generateStockfishVerifiedMotif(
       : (evAfter.mateIn !== null && evAfter.mateIn > 0) || evAfter.scoreCp >= 280;
 
     if (!afterWinning) continue;
+    if (!uciMatchesPlanned(cand.fen, cand.moves[0], evAfter.bestMove, true)) continue;
 
-    // Invariant 3: Every in-between user move must keep a decisive engine advantage!
-    let inBetweenSound = true;
+    // Stage 4b: Walk through every subsequent user turn (down to P_0) and verify Stockfish
+    // confirms decisive advantage AND bestMove === planned motif move at every step!
+    let sequenceUniqueAndSound = true;
     if (cand.moves.length >= 3) {
       const walk = new Chess(cand.fen);
-      for (let step = 0; step < cand.moves.length - 1; step++) {
-        const m = walk.move(cand.moves[step]);
-        if (!m) {
-          inBetweenSound = false;
-          break;
-        }
-        // Check engine eval right after each intermediate USER move (even steps)
-        if (step % 2 === 0) {
-          const evMid = await stockfish.analyze(walk.fen(), { depth: 8, movetimeMs: 75 });
-          if (evMid.engine !== 'stockfish-19') break;
-          // Opponent to move -> negate for user's perspective
-          const userMateMid = evMid.mateIn !== null ? -evMid.mateIn : null;
-          const userCpMid = -evMid.scoreCp;
-          const stillAdvantageous = cand.isMate
-            ? userMateMid !== null && userMateMid > 0
-            : (userMateMid !== null && userMateMid > 0) || userCpMid >= 250;
-          if (!stillAdvantageous) {
-            inBetweenSound = false;
+      for (let step = 0; step < cand.moves.length; step++) {
+        if (step > 0 && step % 2 === 0) {
+          const evStep = await stockfish.analyze(walk.fen(), { depth: 9, movetimeMs: 85 });
+          if (evStep.engine !== 'stockfish-19') break;
+          const stepWinning = cand.isMate
+            ? evStep.mateIn !== null && evStep.mateIn > 0
+            : (evStep.mateIn !== null && evStep.mateIn > 0) || evStep.scoreCp >= 250;
+          if (!stepWinning || !uciMatchesPlanned(walk.fen(), cand.moves[step], evStep.bestMove, true)) {
+            sequenceUniqueAndSound = false;
             break;
           }
         }
+        const m = walk.move(cand.moves[step]);
+        if (!m) {
+          sequenceUniqueAndSound = false;
+          break;
+        }
       }
     }
-    if (!inBetweenSound) continue;
+    if (!sequenceUniqueAndSound) continue;
 
     const afterBadge =
       evAfter.mateIn !== null && evAfter.mateIn > 0
@@ -2276,12 +2314,15 @@ export async function generateStockfishVerifiedMotif(
         : `+${(evAfter.scoreCp / 100).toFixed(1)}`;
     cand.verifiedEval = afterBadge;
 
-    // Invariant 1b: Prove via Stockfish 19 that the pre-blunder position was ENGINE-BALANCED!
+    // Stage 5: 2-Ply Equal-Eval Baseline (1 ply back = P_before, 2 plies back = P_baseline)
+    const oppSide: Side = cand.side === 'white' ? 'black' : 'white';
     const preCandidates = findPreBlunderCandidates(cand.fen, cand.side, cand.moves[0], 6);
+
     for (const pre of preCandidates) {
+      // Ply 1 back (P_before, opponent to move): must be balanced & blunder !== bestMove
       const evBefore = await stockfish.analyze(pre.preBlunderFen, {
         depth: 9,
-        movetimeMs: 95,
+        movetimeMs: 90,
       });
       if (evBefore.engine !== 'stockfish-19') break;
 
@@ -2289,13 +2330,12 @@ export async function generateStockfishVerifiedMotif(
       const userCpBefore = -evBefore.scoreCp;
       const blunderUci = `${pre.blunderMove.from}${pre.blunderMove.to}`;
 
-      // Neither side had a forced mate before the blunder, and the move was genuinely a blunder
       if (userMateBefore !== null || evBefore.mateIn !== null) continue;
       if (evBefore.bestMove === blunderUci) continue;
 
-      const absCp = Math.abs(userCpBefore);
-      if (absCp < bestFallbackPreAbsCp) {
-        bestFallbackPreAbsCp = absCp;
+      const absCpBefore = Math.abs(userCpBefore);
+      if (absCpBefore < bestFallbackScore) {
+        bestFallbackScore = absCpBefore;
         bestFallback = {
           ...cand,
           preBlunderFen: pre.preBlunderFen,
@@ -2304,12 +2344,26 @@ export async function generateStockfishVerifiedMotif(
         };
       }
 
-      // Strict engine-balanced proof: within ±1.3 pawns before the opponent's blunder!
-      if (absCp <= 130) {
-        cand.preBlunderFen = pre.preBlunderFen;
-        cand.blunderMove = pre.blunderMove;
-        cand.preBlunderEval = formatPreEval(userCpBefore);
-        return cand;
+      if (absCpBefore > 130) continue;
+
+      // Ply 2 back (P_baseline, user's turn 1 full move earlier): must ALSO be balanced!
+      const baselineCands = findPreBlunderCandidates(pre.preBlunderFen, oppSide, '', 3);
+      for (const base of baselineCands) {
+        const evBase = await stockfish.analyze(base.preBlunderFen, {
+          depth: 8,
+          movetimeMs: 75,
+        });
+        if (evBase.engine !== 'stockfish-19') break;
+
+        // In P_baseline it is the USER's turn -> eval is already from user's perspective
+        if (evBase.mateIn !== null) continue;
+        if (Math.abs(evBase.scoreCp) <= 140) {
+          // 2-ply equal-eval baseline PROVEN!
+          cand.preBlunderFen = pre.preBlunderFen;
+          cand.blunderMove = pre.blunderMove;
+          cand.preBlunderEval = formatPreEval(userCpBefore);
+          return cand;
+        }
       }
     }
   }
