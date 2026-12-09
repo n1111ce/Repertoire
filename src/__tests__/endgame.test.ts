@@ -3,7 +3,7 @@ import { Chess } from 'chess.js';
 import { ENDGAME_COURSES, ENDGAME_DRILLS } from '../chess/endgames';
 import { findBestEndgameMove } from '../chess/endgameAi';
 import { MOTIF_COURSES, MOTIF_DRILLS } from '../chess/motifs';
-import { MOTIF_RECIPES } from '../chess/motifGenerator';
+import { MOTIF_RECIPES, generateMotifById } from '../chess/motifGenerator';
 import { createRepertoireFromPgn } from '../chess/pgn';
 import { buildPracticeLines } from '../srs/scheduler';
 
@@ -140,6 +140,18 @@ describe('Tactical Motifs & Procedural Generator', () => {
         expect(canMateIn1, `Back-Rank L2 #${i}: reply ${reply.san} must still lose to mate in 1`).toBe(true);
         c.undo();
       }
+    }
+  });
+
+  it('synthesizes a legal retrograde pre-blunder move for every motif recipe', () => {
+    for (const recipe of MOTIF_RECIPES) {
+      const m = generateMotifById(recipe.id, 1);
+      expect(m.preBlunderFen, `${recipe.id} should have preBlunderFen`).toBeTruthy();
+      expect(m.blunderMove, `${recipe.id} should have blunderMove`).toBeTruthy();
+      const pre = new Chess(m.preBlunderFen!);
+      const moved = pre.move({ from: m.blunderMove!.from, to: m.blunderMove!.to });
+      expect(moved, `${recipe.id}: blunderMove must be legal in preBlunderFen`).not.toBeNull();
+      expect(pre.fen().split(' ')[0]).toBe(m.fen.split(' ')[0]);
     }
   });
 });

@@ -141,6 +141,7 @@ interface AppState {
   motifHintShapes: DrawShape[];
   motifStreak: number;
   motifThinking: boolean;
+  motifBlunderAnimating: boolean;
   motifEvalText: string;
 
   // Learn Hub navigation
@@ -200,6 +201,7 @@ const state: AppState = {
   motifHintShapes: [],
   motifStreak: 0,
   motifThinking: false,
+  motifBlunderAnimating: false,
   motifEvalText: '',
 
   learnTab: 'endgames',
@@ -736,23 +738,32 @@ function showEndgameHint(): void {
 
 let motifPrefetch: { key: string; motif: GeneratedMotif } | null = null;
 let motifPrefetchTimer: number | null = null;
+let motifBlunderTimer: number | null = null;
 let motifLoadSeq = 0;
 
-function cancelMotifPrefetch(): void {
+function cancelMotifTimers(): void {
   if (motifPrefetchTimer !== null) {
     window.clearTimeout(motifPrefetchTimer);
     motifPrefetchTimer = null;
   }
+  if (motifBlunderTimer !== null) {
+    window.clearTimeout(motifBlunderTimer);
+    motifBlunderTimer = null;
+  }
 }
 
 function scheduleMotifPrefetch(recipeId: string, difficulty: MotifDifficulty): void {
-  cancelMotifPrefetch();
+  if (motifPrefetchTimer !== null) {
+    window.clearTimeout(motifPrefetchTimer);
+    motifPrefetchTimer = null;
+  }
   const key = `${recipeId}:${difficulty}`;
   motifPrefetchTimer = window.setTimeout(() => {
     motifPrefetchTimer = null;
     if (
       state.mode !== 'motif' ||
       state.motifThinking ||
+      state.motifBlunderAnimating ||
       state.locked ||
       state.motifDrill.recipeId !== recipeId ||
       state.motifDifficulty !== difficulty
@@ -773,19 +784,54 @@ function scheduleMotifPrefetch(recipeId: string, difficulty: MotifDifficulty): v
   }, 180);
 }
 
-function applyGeneratedMotif(generated: GeneratedMotif, resetStreak: boolean): void {
+function applyGeneratedMotif(
+  generated: GeneratedMotif,
+  resetStreak: boolean,
+  seq: number
+): void {
   state.mode = 'motif';
   state.lastLearnMode = 'motif';
   state.motifDrill = generated;
-  state.motifFen = generated.fen;
   state.motifStartMat = materialBalance(generated.fen, generated.side);
   state.motifStep = 0;
-  state.motifLastMove = undefined;
   state.motifStatus = 'playing';
   state.motifHintShapes = [];
   state.motifThinking = false;
-  state.motifEvalText = generated.verifiedEval ?? '';
+  state.motifEvalText = generated.preBlunderEval
+    ? `${generated.preBlunderEval} → ?`
+    : generated.verifiedEval ?? '';
   if (resetStreak) state.motifStreak = 0;
+
+  if (generated.preBlunderFen && generated.blunderMove) {
+    // 1. Show the balanced position BEFORE the blunder (board locked)
+    state.motifFen = generated.preBlunderFen;
+    state.motifLastMove = undefined;
+    state.motifBlunderAnimating = true;
+    state.locked = true;
+    renderAll();
+
+    // 2. Animate the opponent's blunder move smoothly, then unlock for the user!
+    const blunder = generated.blunderMove;
+    motifBlunderTimer = window.setTimeout(() => {
+      motifBlunderTimer = null;
+      if (seq !== motifLoadSeq || state.mode !== 'motif' || state.motifDrill !== generated) {
+        return;
+      }
+      state.motifFen = generated.fen;
+      state.motifLastMove = [blunder.from as Key, blunder.to as Key];
+      state.motifBlunderAnimating = false;
+      state.locked = false;
+      playSound(blunder.san.includes('x') ? 'capture' : 'move', state.settings.soundEnabled);
+      triggerHaptic('light', state.settings.hapticsEnabled);
+      renderAll();
+      scheduleMotifPrefetch(generated.recipeId, generated.difficulty);
+    }, 480);
+    return;
+  }
+
+  state.motifFen = generated.fen;
+  state.motifLastMove = undefined;
+  state.motifBlunderAnimating = false;
   state.locked = false;
   renderAll();
   scheduleMotifPrefetch(generated.recipeId, generated.difficulty);
@@ -799,7 +845,7 @@ function formatEvalBadge(userCp: number, userMate: number | null): string {
 
 function startMotifRecipe(recipeId: string, resetStreak = false): void {
   const seq = ++motifLoadSeq;
-  cancelMotifPrefetch();
+  cancelMotifTimers();
   stockfish.stop();
   void stockfish.warmup();
 
@@ -807,7 +853,7 @@ function startMotifRecipe(recipeId: string, resetStreak = false): void {
   if (motifPrefetch && motifPrefetch.key === key) {
     const cached = motifPrefetch.motif;
     motifPrefetch = null;
-    applyGeneratedMotif(cached, resetStreak);
+    applyGeneratedMotif(cached, resetStreak, seq);
     return;
   }
 
@@ -817,6 +863,7 @@ function startMotifRecipe(recipeId: string, resetStreak = false): void {
   state.motifStatus = 'playing';
   state.motifHintShapes = [];
   state.motifThinking = true;
+  state.motifBlunderAnimating = false;
   state.motifEvalText = 'SF19…';
   state.locked = true;
   if (resetStreak) state.motifStreak = 0;
@@ -824,7 +871,7 @@ function startMotifRecipe(recipeId: string, resetStreak = false): void {
 
   void generateStockfishVerifiedMotif(recipeId, state.motifDifficulty).then((generated) => {
     if (seq !== motifLoadSeq || state.mode !== 'motif') return;
-    applyGeneratedMotif(generated, resetStreak);
+    applyGeneratedMotif(generated, resetStreak, seq);
   });
 }
 
@@ -1575,10 +1622,17 @@ function renderPanel(): void {
       </div>
     `;
 
+    const oppSide = drill.side === 'white' ? 'black' : 'white';
+    const turnLabel = state.motifBlunderAnimating
+      ? `<span class="side-dot ${oppSide}"></span>Opponent moving…`
+      : state.motifThinking
+        ? `<span class="side-dot ${drill.side}"></span>Stockfish 19 verifying…`
+        : `<span class="side-dot ${drill.side}"></span>${drill.side === 'white' ? 'White' : 'Black'} to move${drill.blunderMove ? ` · after ${esc(drill.blunderMove.san)}?` : ''}`;
+
     lowerStrip.innerHTML =
       state.motifStatus === 'playing'
-        ? `<span class="turn-hint"><span class="side-dot ${drill.side}"></span>${state.motifThinking ? 'Stockfish 19 evaluating…' : `${drill.side === 'white' ? 'White' : 'Black'} to move`}</span>`
-        : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Advantage converted!'}</span>`;
+        ? `<span class="turn-hint">${turnLabel}</span>`
+        : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Advantage converted!'}${drill.preBlunderEval && drill.verifiedEval ? ` · ${esc(drill.preBlunderEval)} → ${esc(drill.verifiedEval)}` : ''}</span>`;
 
     actionBar.innerHTML = `
       <button class="icon-btn" id="btn-mt-hint" title="Stockfish Hint" ${state.motifStatus !== 'playing' || state.locked || state.motifThinking ? 'disabled' : ''}>

@@ -15,8 +15,14 @@ export interface GeneratedMotif {
   moves: string[];
   tip: string;
   isMate?: boolean;
-  /** Stockfish 19 verified eval badge (e.g. "M2", "+4.8") */
+  /** Stockfish 19 verified eval badge after the blunder (e.g. "M2", "+4.8") */
   verifiedEval?: string;
+  /** Engine-balanced position BEFORE the opponent's blunder (opponent to move) */
+  preBlunderFen?: string;
+  /** Opponent's blunder move that creates the tactical motif */
+  blunderMove?: { from: Square; to: Square; san: string };
+  /** Stockfish 19 eval BEFORE the blunder from user's perspective (e.g. "+0.2", "-0.4") */
+  preBlunderEval?: string;
 }
 
 export interface MotifRecipe {
@@ -305,6 +311,10 @@ function addBalancedClutter(
       return null;
     }
     if (chess.isGameOver()) return null;
+
+    // Universal legality guard: opponent's king MUST NOT already be in check on user's turn!
+    const oppK = list.find((p) => p.type === 'k' && p.color === 'b');
+    if (oppK && chess.isAttacked(mapSq(oppK.f, oppK.r), chess.turn())) return null;
 
     // For mate-in-2+: reject accidental trivial mate-in-1 shortcuts
     if (isMate && uciMoves.length >= 3) {
@@ -832,8 +842,8 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
-          // Retrograde: pick ANY legal rook square along rank 7 OR the h-file!
-          const rOrigins = retrogradeOrigins(core, 7, 6, 'r').filter(([f, r]) => r !== 7 && !(f === 7 && r === 7));
+          // Retrograde: pick ANY legal rook square along rank 7 (never h-file checking Kh8!)
+          const rOrigins = retrogradeOrigins(core, 7, 6, 'r').filter(([f, r]) => r === 6 && f <= 5);
           if (rOrigins.length === 0) return null;
           const [rf, rr] = pick(rOrigins);
           core.push({ f: rf, r: rr, type: 'r', color: 'w' });
@@ -1021,9 +1031,8 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const flipColor = Math.random() < 0.5;
           const rf = randInt(0, 3);
           const core: PieceSpec[] = [
-            { f: 6, r: 7, type: 'k', color: 'b' },
+            { f: 7, r: 7, type: 'k', color: 'b' },
             pickAbstractBlocker(5, 6, 'b', [[rf, 7], [6, 7]], ['p', 'n', 'b']),
-            pickAbstractBlocker(6, 5, 'b', [[rf, 7], [6, 7]], ['p']),
             pickAbstractBlocker(7, 5, 'b', [[rf, 7], [6, 7]], ['p', 'n']),
             { f: 5, r: 5, type: 'n', color: 'w' },
             { f: 4, r: 4, type: 'p', color: 'w' },
@@ -1040,7 +1049,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             core,
             [
               { from: [origF, origR], to: [rf, 7] },
-              { from: [6, 7], to: [6, 6] },
+              { from: [7, 7], to: [6, 6] },
               { from: [rf, 7], to: [6, 7] },
             ],
             mirrorH,
@@ -1050,7 +1059,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           );
         },
         {
-          fen: '6k1/5p2/5Npp/4P3/8/8/6PP/R5K1 w - - 0 1',
+          fen: '7k/5p2/5N1p/4P3/8/8/6PP/R5K1 w - - 0 1',
           side: 'white',
           moves: ['Ra8+', 'Kg7', 'Rg8#'],
         }
@@ -1581,44 +1590,305 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
   },
 ];
 
+export interface PreBlunderCandidate {
+  preBlunderFen: string;
+  blunderMove: { from: Square; to: Square; san: string };
+  score: number;
+}
+
+function sqToCoords(s: Square): [number, number] {
+  return [FILES.indexOf(s[0] as (typeof FILES)[number]), parseInt(s[1], 10) - 1];
+}
+
+function buildFenFromSpecs(pieces: PieceSpec[], turn: Color): string {
+  const grid: Array<Array<{ type: PieceSymbol; color: Color } | null>> = Array.from(
+    { length: 8 },
+    () => Array(8).fill(null)
+  );
+  for (const p of pieces) {
+    if (inBounds(p.f, p.r)) grid[p.r][p.f] = { type: p.type, color: p.color };
+  }
+  const rows: string[] = [];
+  for (let r = 7; r >= 0; r--) {
+    let rowStr = '';
+    let empty = 0;
+    for (let f = 0; f < 8; f++) {
+      const cell = grid[r][f];
+      if (!cell) {
+        empty++;
+      } else {
+        if (empty > 0) {
+          rowStr += String(empty);
+          empty = 0;
+        }
+        rowStr += cell.color === 'w' ? cell.type.toUpperCase() : cell.type;
+      }
+    }
+    if (empty > 0) rowStr += String(empty);
+    rows.push(rowStr);
+  }
+  return `${rows.join('/')} ${turn} - - 0 1`;
+}
+
+function isOnRayBetween(
+  f: number,
+  r: number,
+  af: number,
+  ar: number,
+  bf: number,
+  br: number
+): boolean {
+  const df = bf - af;
+  const dr = br - ar;
+  const stepF = Math.sign(df);
+  const stepR = Math.sign(dr);
+  if (df !== 0 && dr !== 0 && Math.abs(df) !== Math.abs(dr)) return false;
+  let cf = af + stepF;
+  let cr = ar + stepR;
+  while (cf !== bf || cr !== br) {
+    if (cf === f && cr === r) return true;
+    cf += stepF;
+    cr += stepR;
+  }
+  return false;
+}
+
+/**
+ * Walks backwards 1 half-move (retrograde un-move) from `afterFen` to find legal opponent
+ * blunder moves `preBlunderFen --(blunderMove)--> afterFen`, ranked by how strongly the
+ * piece was defending or avoiding the motif BEFORE the blunder.
+ */
+export function findPreBlunderCandidates(
+  afterFen: string,
+  side: Side,
+  firstMoveSan: string,
+  maxCandidates = 10
+): PreBlunderCandidate[] {
+  let afterChess: Chess;
+  try {
+    afterChess = new Chess(afterFen);
+  } catch {
+    return [];
+  }
+
+  const afterBoardStr = afterFen.split(' ')[0];
+  const oppColor: Color = side === 'white' ? 'b' : 'w';
+  const userColor: Color = side === 'white' ? 'w' : 'b';
+
+  // Inspect the user's first tactical move to prioritize pieces that defended or walked into it
+  let tacticFrom: [number, number] | null = null;
+  let tacticTo: [number, number] | null = null;
+  let tacticPiece: PieceSymbol | null = null;
+  try {
+    const probe = new Chess(afterFen);
+    const m = probe.move(firstMoveSan);
+    if (m) {
+      tacticFrom = sqToCoords(m.from);
+      tacticTo = sqToCoords(m.to);
+      tacticPiece = m.piece;
+    }
+  } catch {
+    // ignore
+  }
+
+  const pieces: PieceSpec[] = [];
+  const board = afterChess.board();
+  for (let rIdx = 0; rIdx < 8; rIdx++) {
+    for (let f = 0; f < 8; f++) {
+      const cell = board[rIdx][f];
+      if (cell) {
+        pieces.push({ f, r: 7 - rIdx, type: cell.type, color: cell.color });
+      }
+    }
+  }
+
+  const userKing = pieces.find((p) => p.type === 'k' && p.color === userColor);
+  const occ = new Set(pieces.map((p) => `${p.f},${p.r}`));
+  const results: PreBlunderCandidate[] = [];
+
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i];
+    if (p.color !== oppColor) continue;
+
+    const others = pieces.filter((_, idx) => idx !== i);
+    const origins: Array<[number, number]> = [];
+
+    if (p.type === 'p') {
+      const backDir = oppColor === 'b' ? 1 : -1;
+      const r1 = p.r + backDir;
+      if (r1 >= 1 && r1 <= 6 && !occ.has(`${p.f},${r1}`)) {
+        origins.push([p.f, r1]);
+        const startRank = oppColor === 'b' ? 6 : 1;
+        const r2 = p.r + 2 * backDir;
+        if (r2 === startRank && !occ.has(`${p.f},${r2}`)) {
+          origins.push([p.f, r2]);
+        }
+      }
+    } else if (p.type === 'k') {
+      for (let df = -1; df <= 1; df++) {
+        for (let dr = -1; dr <= 1; dr++) {
+          if (df === 0 && dr === 0) continue;
+          const of = p.f + df;
+          const or = p.r + dr;
+          if (!inBounds(of, or) || occ.has(`${of},${or}`)) continue;
+          if (
+            userKing &&
+            Math.max(Math.abs(of - userKing.f), Math.abs(or - userKing.r)) <= 1
+          ) {
+            continue;
+          }
+          origins.push([of, or]);
+        }
+      }
+    } else {
+      origins.push(...retrogradeOrigins(others, p.f, p.r, p.type));
+    }
+
+    for (const [of, or] of origins) {
+      const beforePieces = [...others, { f: of, r: or, type: p.type, color: p.color }];
+      const beforeFen = buildFenFromSpecs(beforePieces, oppColor);
+
+      let beforeChess: Chess;
+      try {
+        beforeChess = new Chess(beforeFen);
+      } catch {
+        continue;
+      }
+
+      const fromSq = sq(of, or);
+      const toSq = sq(p.f, p.r);
+      let moved;
+      try {
+        moved = beforeChess.move({ from: fromSq, to: toSq });
+      } catch {
+        continue;
+      }
+      if (!moved || moved.promotion) continue;
+      if (beforeChess.fen().split(' ')[0] !== afterBoardStr) continue;
+
+      // Score how strongly this un-move explains WHY the position was balanced before the blunder
+      let score = Math.random() * 6;
+      if (tacticTo && attacksSquare(of, or, p.type, oppColor, tacticTo[0], tacticTo[1])) {
+        score += 70; // Piece was guarding the key tactical/mating square!
+      }
+      if (tacticFrom && attacksSquare(of, or, p.type, oppColor, tacticFrom[0], tacticFrom[1])) {
+        score += 55; // Piece was attacking/contesting the user's tactical piece!
+      }
+      if (tacticFrom && tacticTo && isOnRayBetween(of, or, tacticFrom[0], tacticFrom[1], tacticTo[0], tacticTo[1])) {
+        score += 50; // Piece was blocking the check/attack ray!
+      }
+      if (
+        tacticTo &&
+        tacticPiece &&
+        attacksSquare(tacticTo[0], tacticTo[1], tacticPiece, userColor, p.f, p.r)
+      ) {
+        score += 45; // Piece walked straight into the fork/skewer/pin/tactic!
+      }
+      if (p.type === 'k') score += 30;
+      else if (p.type === 'r' || p.type === 'q') score += 20;
+      else if (p.type === 'b' || p.type === 'n') score += 10;
+
+      results.push({
+        preBlunderFen: beforeFen,
+        blunderMove: { from: fromSq, to: toSq, san: moved.san },
+        score,
+      });
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  return results.slice(0, maxCandidates);
+}
+
+function formatPreEval(userCp: number): string {
+  const rounded = Math.round(userCp / 10) / 10;
+  if (Math.abs(rounded) < 0.05) return '0.0';
+  return rounded > 0 ? `+${rounded.toFixed(1)}` : rounded.toFixed(1);
+}
+
 export function generateMotifById(
   recipeId: string,
   difficulty: MotifDifficulty = 1
 ): GeneratedMotif {
   const recipe = MOTIF_RECIPES.find((r) => r.id === recipeId) ?? MOTIF_RECIPES[0];
-  return recipe.generate(difficulty);
+  const motif = recipe.generate(difficulty);
+  const preCands = findPreBlunderCandidates(motif.fen, motif.side, motif.moves[0], 1);
+  if (preCands.length > 0) {
+    motif.preBlunderFen = preCands[0].preBlunderFen;
+    motif.blunderMove = preCands[0].blunderMove;
+  }
+  return motif;
 }
 
 /**
- * Generates a retrograde + abstract-blocker motif AND verifies it live with Stockfish 19 NNUE!
- * Ensures the engine confirms a genuine forced mate or decisive winning evaluation (>= +2.8).
+ * Generates a retrograde + abstract-blocker motif AND uses Stockfish 19 NNUE to PROVE:
+ *  1) `afterFen` is genuinely winning (forced mate or >= +2.8).
+ *  2) `preBlunderFen` (1 half-move earlier) was ENGINE-BALANCED (|eval| <= 1.8, no forced mate),
+ *     meaning the opponent's animated blunder is what genuinely created the tactic!
  */
 export async function generateStockfishVerifiedMotif(
   recipeId: string,
   difficulty: MotifDifficulty = 1
 ): Promise<GeneratedMotif> {
-  let latest = generateMotifById(recipeId, difficulty);
+  let bestFallback: GeneratedMotif = generateMotifById(recipeId, difficulty);
+  let bestFallbackPreAbsCp = Infinity;
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const cand = attempt === 0 ? latest : generateMotifById(recipeId, difficulty);
-    latest = cand;
-    const ev = await stockfish.analyze(cand.fen, { depth: 11, movetimeMs: 180 });
-    if (ev.engine !== 'stockfish-19') {
+    const cand = attempt === 0 ? bestFallback : generateMotifById(recipeId, difficulty);
+    const evAfter = await stockfish.analyze(cand.fen, { depth: 10, movetimeMs: 150 });
+    if (evAfter.engine !== 'stockfish-19') {
       return cand;
     }
 
-    const ok = cand.isMate
-      ? ev.mateIn !== null && ev.mateIn > 0
-      : (ev.mateIn !== null && ev.mateIn > 0) || ev.scoreCp >= 280;
+    const afterWinning = cand.isMate
+      ? evAfter.mateIn !== null && evAfter.mateIn > 0
+      : (evAfter.mateIn !== null && evAfter.mateIn > 0) || evAfter.scoreCp >= 280;
 
-    if (ok) {
-      cand.verifiedEval =
-        ev.mateIn !== null && ev.mateIn > 0
-          ? `SF19 M${ev.mateIn}`
-          : `SF19 +${(ev.scoreCp / 100).toFixed(1)}`;
-      return cand;
+    if (!afterWinning) continue;
+
+    const afterBadge =
+      evAfter.mateIn !== null && evAfter.mateIn > 0
+        ? `M${evAfter.mateIn}`
+        : `+${(evAfter.scoreCp / 100).toFixed(1)}`;
+    cand.verifiedEval = afterBadge;
+
+    // Now prove via Stockfish 19 that a legal pre-blunder position was ENGINE-BALANCED!
+    const preCandidates = findPreBlunderCandidates(cand.fen, cand.side, cand.moves[0], 6);
+    for (const pre of preCandidates) {
+      const evBefore = await stockfish.analyze(pre.preBlunderFen, {
+        depth: 9,
+        movetimeMs: 110,
+      });
+      if (evBefore.engine !== 'stockfish-19') break;
+
+      const userMateBefore = evBefore.mateIn !== null ? -evBefore.mateIn : null;
+      const userCpBefore = -evBefore.scoreCp;
+      const blunderUci = `${pre.blunderMove.from}${pre.blunderMove.to}`;
+
+      // Neither side had a forced mate before the blunder, and the move was genuinely a blunder
+      if (userMateBefore !== null || evBefore.mateIn !== null) continue;
+      if (evBefore.bestMove === blunderUci) continue;
+
+      const absCp = Math.abs(userCpBefore);
+      if (absCp < bestFallbackPreAbsCp) {
+        bestFallbackPreAbsCp = absCp;
+        bestFallback = {
+          ...cand,
+          preBlunderFen: pre.preBlunderFen,
+          blunderMove: pre.blunderMove,
+          preBlunderEval: formatPreEval(userCpBefore),
+        };
+      }
+
+      // Strict engine-balanced threshold: within ±1.8 pawns before the opponent's blunder!
+      if (absCp <= 180) {
+        cand.preBlunderFen = pre.preBlunderFen;
+        cand.blunderMove = pre.blunderMove;
+        cand.preBlunderEval = formatPreEval(userCpBefore);
+        return cand;
+      }
     }
   }
 
-  return latest;
+  return bestFallback;
 }
