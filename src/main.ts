@@ -44,6 +44,7 @@ import {
   resetRepertoireCards,
   saveActiveRepertoireId,
   saveCard,
+  saveMotifProgress,
   saveRepertoire,
   saveSettings,
   saveSolvedEndgames,
@@ -60,15 +61,17 @@ import { evaluateEndgame } from './chess/endgameAi';
 import { materialBalance, stockfish } from './chess/stockfish';
 import {
   MOTIF_COURSES,
+  MOTIF_DRILLS,
   type MotifCourseId,
 } from './chess/motifs';
 import {
   MOTIF_RECIPES,
-  generateMotifById,
   generateStockfishVerifiedMotif,
   type GeneratedMotif,
   type MotifDifficulty,
 } from './chess/motifGenerator';
+import { generateMotifAsync } from './chess/motifWorkerClient';
+import { reviewMotifProgress, type MotifProgress } from './srs/motifSrs';
 import { playSound, triggerHaptic } from './audio/sound';
 import { ICONS } from './ui/icons';
 import {
@@ -131,11 +134,16 @@ interface AppState {
 
   // Tactical Motif state (Stockfish 19 + Procedural Infinite Examples)
   solvedMotifs: string[];
+  motifProgress: Record<string, MotifProgress>;
   motifDifficulty: MotifDifficulty;
   motifDrill: GeneratedMotif;
   motifFen: string;
   motifStartMat: number;
   motifStep: number;
+  /** True once the user plays a winning alternative move off the scripted recipe line. */
+  motifOffLine: boolean;
+  /** True if the user made a mistake or requested a hint on the current motif. */
+  motifHadMistake: boolean;
   motifLastMove: [Key, Key] | undefined;
   motifStatus: 'playing' | 'won';
   motifHintShapes: DrawShape[];
@@ -156,7 +164,17 @@ interface AppState {
   updateStatus: string;
 }
 
-const initialMotif = generateMotifById(MOTIF_RECIPES[0].id, 1);
+const initialMotif: GeneratedMotif = {
+  recipeId: MOTIF_DRILLS[0].id,
+  courseId: MOTIF_DRILLS[0].courseId,
+  name: MOTIF_DRILLS[0].name,
+  difficulty: 1,
+  fen: MOTIF_DRILLS[0].fen,
+  side: MOTIF_DRILLS[0].side,
+  moves: MOTIF_DRILLS[0].moves,
+  tip: MOTIF_DRILLS[0].tip,
+  isMate: MOTIF_DRILLS[0].isMate,
+};
 
 const state: AppState = {
   repertoires: [],
@@ -191,11 +209,14 @@ const state: AppState = {
   endgameThinking: false,
 
   solvedMotifs: [],
+  motifProgress: {},
   motifDifficulty: 1,
   motifDrill: initialMotif,
   motifFen: initialMotif.fen,
   motifStartMat: materialBalance(initialMotif.fen, initialMotif.side),
   motifStep: 0,
+  motifOffLine: false,
+  motifHadMistake: false,
   motifLastMove: undefined,
   motifStatus: 'playing',
   motifHintShapes: [],
@@ -771,13 +792,18 @@ function scheduleMotifPrefetch(recipeId: string, difficulty: MotifDifficulty): v
       return;
     }
     const seqAtStart = motifLoadSeq;
-    void generateStockfishVerifiedMotif(recipeId, difficulty).then((motif) => {
-      if (
-        seqAtStart === motifLoadSeq &&
-        state.mode === 'motif' &&
-        state.motifDrill.recipeId === recipeId &&
-        state.motifDifficulty === difficulty
-      ) {
+    const isStale = () =>
+      seqAtStart !== motifLoadSeq ||
+      state.mode !== 'motif' ||
+      state.motifDrill.recipeId !== recipeId ||
+      state.motifDifficulty !== difficulty;
+
+    void generateStockfishVerifiedMotif(recipeId, difficulty, {
+      priority: 'background',
+      shouldCancel: isStale,
+      synthesize: generateMotifAsync,
+    }).then((motif) => {
+      if (!isStale()) {
         motifPrefetch = { key, motif };
       }
     });
@@ -794,12 +820,16 @@ function applyGeneratedMotif(
   state.motifDrill = generated;
   state.motifStartMat = materialBalance(generated.fen, generated.side);
   state.motifStep = 0;
+  state.motifOffLine = false;
+  state.motifHadMistake = false;
   state.motifStatus = 'playing';
   state.motifHintShapes = [];
   state.motifThinking = false;
-  state.motifEvalText = generated.preBlunderEval
-    ? `${generated.preBlunderEval} → ?`
-    : generated.verifiedEval ?? '';
+  state.motifEvalText = generated.verified
+    ? generated.preBlunderEval
+      ? `${generated.preBlunderEval} → ?`
+      : generated.verifiedEval ?? ''
+    : 'Unverified';
   if (resetStreak) state.motifStreak = 0;
 
   if (generated.preBlunderFen && generated.blunderMove) {
@@ -869,7 +899,11 @@ function startMotifRecipe(recipeId: string, resetStreak = false): void {
   if (resetStreak) state.motifStreak = 0;
   renderAll();
 
-  void generateStockfishVerifiedMotif(recipeId, state.motifDifficulty).then((generated) => {
+  void generateStockfishVerifiedMotif(recipeId, state.motifDifficulty, {
+    priority: 'user',
+    shouldCancel: () => seq !== motifLoadSeq || state.mode !== 'motif',
+    synthesize: generateMotifAsync,
+  }).then((generated) => {
     if (seq !== motifLoadSeq || state.mode !== 'motif') return;
     applyGeneratedMotif(generated, resetStreak, seq);
   });
@@ -884,6 +918,15 @@ async function markMotifSolved(recipeId: string): Promise<void> {
     state.solvedMotifs.push(recipeId);
     await saveSolvedMotifs(state.solvedMotifs);
   }
+  const updated = reviewMotifProgress(
+    state.motifProgress[recipeId],
+    recipeId,
+    state.motifDrill.difficulty,
+    !state.motifHadMistake
+  );
+  state.motifProgress[recipeId] = updated;
+  await saveMotifProgress(state.motifProgress);
+  renderPanel();
 }
 
 async function handleMotifMove(
@@ -908,7 +951,7 @@ async function handleMotifMove(
   }
 
   const newFen = chess.fen();
-  const expectedSan = state.motifDrill.moves[state.motifStep];
+  const expectedSan = state.motifOffLine ? undefined : state.motifDrill.moves[state.motifStep];
   const exactMatch = Boolean(expectedSan && played.san === expectedSan);
 
   // Instant win on checkmate!
@@ -981,10 +1024,16 @@ async function handleMotifMove(
   state.motifThinking = true;
   renderPanel();
 
-  const evalRes = await stockfish.analyze(newFen, { depth: 12, movetimeMs: 320 });
+  const evalRes = await stockfish.analyze(newFen, { depth: 12, movetimeMs: 320, priority: 'user' });
   if (state.mode !== 'motif' || state.motifFen !== prevFen) return;
 
   state.motifThinking = false;
+  if (evalRes.aborted) {
+    state.locked = false;
+    renderAll();
+    return;
+  }
+
   // Eval returned by Stockfish is from opponent's turn -> negate for user's perspective
   const userCp = -evalRes.scoreCp;
   const userMate = evalRes.mateIn !== null ? -evalRes.mateIn : null;
@@ -993,6 +1042,7 @@ async function handleMotifMove(
     (!state.motifDrill.isMate && userCp >= 300);
 
   if (!keepsWin) {
+    state.motifHadMistake = true;
     state.locked = false;
     playSound('wrong', state.settings.soundEnabled);
     triggerHaptic('error', state.settings.hapticsEnabled);
@@ -1005,6 +1055,7 @@ async function handleMotifMove(
   state.motifFen = newFen;
   state.motifLastMove = [from, to];
   state.motifStep++;
+  state.motifOffLine = true;
   state.motifHintShapes = [];
   state.motifEvalText = formatEvalBadge(userCp, userMate);
 
@@ -1036,6 +1087,7 @@ async function handleMotifMove(
     if (reply) {
       state.motifFen = c2.fen();
       state.motifLastMove = [rf, rt];
+      state.motifStep++;
       playSound(reply.san.includes('x') ? 'capture' : 'move', state.settings.soundEnabled);
     }
   }
@@ -1046,9 +1098,10 @@ async function handleMotifMove(
 
 function showMotifHint(): void {
   if (state.motifStatus !== 'playing' || state.locked || state.motifThinking) return;
+  state.motifHadMistake = true;
 
   // Prefer the motif's planned move if we are still on the recipe line; otherwise ask Stockfish 19
-  const expectedSan = state.motifDrill.moves[state.motifStep];
+  const expectedSan = state.motifOffLine ? undefined : state.motifDrill.moves[state.motifStep];
   if (expectedSan) {
     const chess = new Chess(state.motifFen);
     try {
@@ -1069,9 +1122,9 @@ function showMotifHint(): void {
   const fenNow = state.motifFen;
   state.motifThinking = true;
   renderPanel();
-  void stockfish.analyze(fenNow, { depth: 12, movetimeMs: 320 }).then((res) => {
+  void stockfish.analyze(fenNow, { depth: 12, movetimeMs: 320, priority: 'user' }).then((res) => {
     state.motifThinking = false;
-    if (state.mode !== 'motif' || state.motifFen !== fenNow || !res.bestMove) {
+    if (state.mode !== 'motif' || state.motifFen !== fenNow || res.aborted || !res.bestMove) {
       renderPanel();
       return;
     }
@@ -1611,6 +1664,7 @@ function renderPanel(): void {
           <div class="stat-chips">
             <span class="stat-chip accent">${state.motifEvalText || (drill.isMate ? 'Mate' : 'Tactic')}</span>
             <span class="stat-chip">${doneUserMoves}/${totalUserMoves}</span>
+            ${state.motifProgress[drill.recipeId] ? `<span class="stat-chip">${state.motifProgress[drill.recipeId].rating}</span>` : ''}
             ${state.motifStreak > 0 ? `<span class="stat-chip">×${state.motifStreak}</span>` : ''}
           </div>
           <div class="filter-pills">
@@ -1632,7 +1686,7 @@ function renderPanel(): void {
     lowerStrip.innerHTML =
       state.motifStatus === 'playing'
         ? `<span class="turn-hint">${turnLabel}</span>`
-        : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Advantage converted!'}${drill.preBlunderEval && drill.verifiedEval ? ` · ${esc(drill.preBlunderEval)} → ${esc(drill.verifiedEval)}` : ''}</span>`;
+        : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Advantage converted!'}${drill.verified && drill.preBlunderEval && drill.verifiedEval ? ` · ${esc(drill.preBlunderEval)} → ${esc(drill.verifiedEval)}` : ''}</span>`;
 
     actionBar.innerHTML = `
       <button class="icon-btn" id="btn-mt-hint" title="Stockfish Hint" ${state.motifStatus !== 'playing' || state.locked || state.motifThinking ? 'disabled' : ''}>
@@ -2712,6 +2766,7 @@ async function boot(): Promise<void> {
   state.activeRepertoireId = data.activeRepertoireId;
   state.solvedEndgames = data.solvedEndgames;
   state.solvedMotifs = data.solvedMotifs;
+  state.motifProgress = data.motifProgress;
 
   renderShell();
   startPracticeSession('due');

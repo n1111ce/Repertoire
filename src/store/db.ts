@@ -6,6 +6,8 @@ import {
   type SrsCard,
 } from '../types';
 
+import type { MotifProgress } from '../srs/motifSrs';
+
 const DB_NAME = 'repertoire_db';
 const DB_VERSION = 1;
 const STORE_REPS = 'repertoires';
@@ -19,6 +21,7 @@ export interface AppDataSnapshot {
   activeRepertoireId: string | null;
   solvedEndgames: string[];
   solvedMotifs: string[];
+  motifProgress: Record<string, MotifProgress>;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -70,7 +73,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
   try {
     const db = await openDb();
     const tx = db.transaction([STORE_REPS, STORE_CARDS, STORE_META], 'readonly');
-    const [reps, cardList, settingsRow, activeRow, initializedRow, solvedRow, motifsRow] = await Promise.all([
+    const [reps, cardList, settingsRow, activeRow, initializedRow, solvedRow, motifsRow, motifProgRow] = await Promise.all([
       txPromise<Repertoire[]>(tx.objectStore(STORE_REPS).getAll()),
       txPromise<SrsCard[]>(tx.objectStore(STORE_CARDS).getAll()),
       txPromise<{ key: string; value: AppSettings } | undefined>(
@@ -87,6 +90,9 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       ),
       txPromise<{ key: string; value: string[] } | undefined>(
         tx.objectStore(STORE_META).get('solvedMotifs')
+      ),
+      txPromise<{ key: string; value: Record<string, MotifProgress> } | undefined>(
+        tx.objectStore(STORE_META).get('motifProgress')
       ),
     ]);
     db.close();
@@ -117,8 +123,18 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
 
     const solvedEndgames = Array.isArray(solvedRow?.value) ? solvedRow.value : [];
     const solvedMotifs = Array.isArray(motifsRow?.value) ? motifsRow.value : [];
+    const motifProgress =
+      motifProgRow?.value && typeof motifProgRow.value === 'object' ? motifProgRow.value : {};
 
-    return { repertoires, cards, settings, activeRepertoireId, solvedEndgames, solvedMotifs };
+    return {
+      repertoires,
+      cards,
+      settings,
+      activeRepertoireId,
+      solvedEndgames,
+      solvedMotifs,
+      motifProgress,
+    };
   } catch {
     // Fallback if IndexedDB is unavailable
     const starters = createStarterRepertoires();
@@ -129,6 +145,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       activeRepertoireId: starters[0]?.id ?? null,
       solvedEndgames: [],
       solvedMotifs: [],
+      motifProgress: {},
     };
   }
 }
@@ -193,4 +210,10 @@ export async function saveSolvedEndgames(ids: string[]): Promise<void> {
 
 export async function saveSolvedMotifs(ids: string[]): Promise<void> {
   await saveMeta('solvedMotifs', ids);
+}
+
+export async function saveMotifProgress(
+  progress: Record<string, MotifProgress>
+): Promise<void> {
+  await saveMeta('motifProgress', progress);
 }
