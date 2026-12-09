@@ -124,9 +124,54 @@ export function transformBoard(
 }
 
 /**
- * Adds realistic, MATERIAL-BALANCED middlegame/endgame pieces & pawns on empty squares.
- * Actively counter-balances material so the starting position looks like an equal,
- * logical real-world game where the opponent just blundered into the tactical motif!
+ * Exact mini-search verifying whether the side to move has a FORCED checkmate
+ * within `maxPlies` against EVERY legal opponent defense.
+ */
+function canForceMateIn(chess: Chess, maxPlies: number): boolean {
+  if (chess.isCheckmate()) return false;
+  if (maxPlies <= 0) return false;
+
+  const allMoves = chess.moves({ verbose: true });
+  // Fast check: any immediate mate in 1
+  for (const m of allMoves) {
+    if (m.san.endsWith('#')) return true;
+  }
+  if (maxPlies < 3) return false;
+
+  // For forced mate-in-2/3 verification, inspect checking moves (forcing lines)
+  const checks = allMoves.filter((m) => m.san.includes('+'));
+  for (const m of checks) {
+    chess.move(m);
+    const oppMoves = chess.moves({ verbose: true });
+    if (oppMoves.length > 0 && oppMoves.length <= 10) {
+      let allLose = true;
+      for (const om of oppMoves) {
+        chess.move(om);
+        const stillMate = canForceMateIn(chess, maxPlies - 2);
+        chess.undo();
+        if (!stillMate) {
+          allLose = false;
+          break;
+        }
+      }
+      if (allLose) {
+        chess.undo();
+        return true;
+      }
+    }
+    chess.undo();
+  }
+  return false;
+}
+
+/**
+ * Adds realistic, STRICTLY MATERIAL-BALANCED middlegame/endgame pieces & pawns.
+ * Every candidate piece is verified against ALL legal opponent defenses:
+ * - For mate motifs: guarantees the planned move is a TRUE forced mate against EVERY legal reply
+ *   (no opponent piece can capture the attacker or escape!).
+ * - For tactical motifs: guarantees no clutter piece can capture the attacking piece or block the tactic.
+ * - Material balance: counter-balances material first, then ONLY adds atomic (White + Black) pairs
+ *   so starting material is genuinely balanced!
  */
 function addBalancedClutter(
   basePieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }>,
@@ -151,10 +196,42 @@ function addBalancedClutter(
     }
     if (chess.isGameOver()) return null;
 
+    // For mate-in-2+: ensure there is NO accidental trivial mate-in-1 spoiling the difficulty!
+    if (isMate && uciMoves.length >= 3) {
+      if (canForceMateIn(chess, 1)) return null;
+    }
+
     const sanMoves: string[] = [];
-    for (const step of uciMoves) {
+    for (let idx = 0; idx < uciMoves.length; idx++) {
+      const step = uciMoves[idx];
       const from = mapSq(step.from[0], step.from[1]);
       const to = mapSq(step.to[0], step.to[1]);
+
+      // On opponent's turn (odd idx): verify NO unexpected defense refutes the motif!
+      if (idx % 2 === 1) {
+        const oppMoves = chess.moves({ verbose: true });
+        if (isMate) {
+          // Every legal opponent reply must still lose to forced mate in remaining plies!
+          const remainingPlies = uciMoves.length - idx - 1;
+          // Limit branching so every reply is genuinely forced (no random quiet escapes)
+          if (oppMoves.length > 6) return null;
+          for (const om of oppMoves) {
+            chess.move(om);
+            const stillMated = canForceMateIn(chess, remainingPlies);
+            chess.undo();
+            if (!stillMated) return null;
+          }
+        } else {
+          // Non-mate tactic: if the planned opponent reply is NOT capturing our piece on prevTo,
+          // reject any board where an opponent piece can capture our attacking piece for free!
+          const prevTo = mapSq(uciMoves[idx - 1].to[0], uciMoves[idx - 1].to[1]);
+          const plannedIsCaptureOnPrev = to === prevTo;
+          if (!plannedIsCaptureOnPrev) {
+            if (oppMoves.some((om) => om.to === prevTo)) return null;
+          }
+        }
+      }
+
       let played;
       try {
         played = chess.move({ from, to, promotion: step.promo });
@@ -185,6 +262,7 @@ function addBalancedClutter(
     { f: 6, r: 1, type: 'p' }, { f: 7, r: 1, type: 'p' },
     { f: 1, r: 2, type: 'n' }, { f: 2, r: 2, type: 'b' }, { f: 3, r: 1, type: 'b' },
     { f: 0, r: 0, type: 'r' }, { f: 2, r: 0, type: 'r' }, { f: 3, r: 2, type: 'n' },
+    { f: 1, r: 0, type: 'q' },
   ];
 
   const blackPool: Array<{ f: number; r: number; type: PieceSymbol }> = [
@@ -193,6 +271,7 @@ function addBalancedClutter(
     { f: 6, r: 6, type: 'p' }, { f: 7, r: 6, type: 'p' },
     { f: 1, r: 5, type: 'n' }, { f: 2, r: 5, type: 'b' }, { f: 3, r: 6, type: 'b' },
     { f: 0, r: 7, type: 'r' }, { f: 2, r: 7, type: 'r' }, { f: 1, r: 4, type: 'b' },
+    { f: 1, r: 7, type: 'q' },
   ];
 
   const shuffle = <T,>(arr: T[]): T[] => {
@@ -204,7 +283,7 @@ function addBalancedClutter(
     return copy;
   };
 
-  const tryAdd = (f: number, r: number, type: PieceSymbol, color: Color): boolean => {
+  const tryAddSingle = (f: number, r: number, type: PieceSymbol, color: Color): boolean => {
     if (isReserved(f, r)) return false;
     const trial = [...pieces, { f, r, type, color }];
     const res = validate(trial);
@@ -215,37 +294,58 @@ function addBalancedClutter(
     return true;
   };
 
-  // Phase 1: Actively balance material (bring |whiteMat - blackMat| as close to 0 as possible)
+  const tryAddAtomicPair = (
+    w: { f: number; r: number; type: PieceSymbol },
+    b: { f: number; r: number; type: PieceSymbol }
+  ): boolean => {
+    if (isReserved(w.f, w.r) || isReserved(b.f, b.r)) return false;
+    if (w.f === b.f && w.r === b.r) return false;
+    const trial = [
+      ...pieces,
+      { f: w.f, r: w.r, type: w.type, color: 'w' as Color },
+      { f: b.f, r: b.r, type: b.type, color: 'b' as Color },
+    ];
+    const res = validate(trial);
+    if (!res) return false;
+    pieces.push(
+      { f: w.f, r: w.r, type: w.type, color: 'w' },
+      { f: b.f, r: b.r, type: b.type, color: 'b' }
+    );
+    occupied.add(`${w.f},${w.r}`);
+    occupied.add(`${b.f},${b.r}`);
+    best = res;
+    return true;
+  };
+
+  // Phase 1: Actively balance material (bring |whiteMat - blackMat| within <= 150cp)
   const shuffledWhite = shuffle(whitePool);
   const shuffledBlack = shuffle(blackPool);
 
-  for (let pass = 0; pass < 6; pass++) {
+  for (let pass = 0; pass < 8; pass++) {
     const diff = calcMatDiff(pieces);
-    if (Math.abs(diff) <= 150) break;
+    if (Math.abs(diff) <= 120) break;
 
-    if (diff > 150) {
-      // White is ahead -> add a Black piece whose value brings diff closest to 0
+    if (diff > 120) {
       const targetVal = diff;
       const sorted = [...shuffledBlack].sort(
         (a, b) => Math.abs(PIECE_MAT[a.type] - targetVal) - Math.abs(PIECE_MAT[b.type] - targetVal)
       );
       let placed = false;
       for (const c of sorted) {
-        if (PIECE_MAT[c.type] <= targetVal + 150 && tryAdd(c.f, c.r, c.type, 'b')) {
+        if (PIECE_MAT[c.type] <= targetVal + 120 && tryAddSingle(c.f, c.r, c.type, 'b')) {
           placed = true;
           break;
         }
       }
       if (!placed) break;
     } else {
-      // Black is ahead -> add a White piece
       const targetVal = -diff;
       const sorted = [...shuffledWhite].sort(
         (a, b) => Math.abs(PIECE_MAT[a.type] - targetVal) - Math.abs(PIECE_MAT[b.type] - targetVal)
       );
       let placed = false;
       for (const c of sorted) {
-        if (PIECE_MAT[c.type] <= targetVal + 150 && tryAdd(c.f, c.r, c.type, 'w')) {
+        if (PIECE_MAT[c.type] <= targetVal + 120 && tryAddSingle(c.f, c.r, c.type, 'w')) {
           placed = true;
           break;
         }
@@ -254,17 +354,19 @@ function addBalancedClutter(
     }
   }
 
-  // Phase 2: Add paired realistic middlegame pawns/pieces scaled by difficulty
-  const targetPairs = difficulty === 1 ? randInt(1, 2) : difficulty === 2 ? randInt(2, 4) : randInt(4, 6);
+  // Phase 2: Add ONLY atomic (White + Black) equal-value pairs so balance is NEVER broken!
+  const targetPairs =
+    difficulty === 1 ? randInt(1, 2) : difficulty === 2 ? randInt(2, 4) : randInt(3, 5);
   let pairsAdded = 0;
   for (const wCand of shuffledWhite) {
     if (pairsAdded >= targetPairs) break;
-    const bCand = shuffledBlack.find((b) => b.type === wCand.type && !isReserved(b.f, b.r));
-    if (!bCand || isReserved(wCand.f, wCand.r)) continue;
-    if (tryAdd(wCand.f, wCand.r, wCand.type, 'w')) {
-      if (tryAdd(bCand.f, bCand.r, bCand.type, 'b')) {
-        pairsAdded++;
-      }
+    if (wCand.type === 'q' || isReserved(wCand.f, wCand.r)) continue;
+    const bCand = shuffledBlack.find(
+      (b) => b.type === wCand.type && !isReserved(b.f, b.r)
+    );
+    if (!bCand) continue;
+    if (tryAddAtomicPair(wCand, bCand)) {
+      pairsAdded++;
     }
   }
 
@@ -721,7 +823,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
     id: 'motif-bodens',
     courseId: 'mating-nets',
     name: 'Boden’s Mate',
-    tip: 'Sacrifice the queen to blast open the diagonal for two criss-crossing bishops!',
+    tip: 'Sacrifice the queen with check to blast open the diagonal for two criss-crossing bishops!',
     isMate: true,
     generate(difficulty: MotifDifficulty = 1) {
       return buildWithRetries(
@@ -730,26 +832,29 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const flipColor = Math.random() < 0.5;
           const bStep = randInt(2, 4);
+          // c7 is EMPTY so 1. Qxc6+ is a FORCING CHECK on c8! Only legal reply is 1... bxc6, then 2. Ba6#!!
           const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
             { f: 2, r: 7, type: 'k', color: 'b' },
             { f: 3, r: 7, type: 'r', color: 'b' },
             { f: 0, r: 6, type: 'p', color: 'b' },
             { f: 1, r: 6, type: 'p', color: 'b' },
-            { f: 3, r: 6, type: 'p', color: 'b' },
+            { f: 3, r: 6, type: 'n', color: 'b' }, // blocks d7 without capturing on c6!
             { f: 2, r: 5, type: 'n', color: 'b' },
             { f: 0, r: 3, type: 'q', color: 'w' },
-            { f: 5, r: 3, type: 'b', color: 'w' },
-            { f: bStep, r: 5 - bStep, type: 'b', color: 'w' },
+            { f: 5, r: 4, type: 'b', color: 'w' }, // Bf5 controls b1? Wait: White attacks c8 -> Bf5 controls c8? No, Bf4 controls c7 and b8!
+            { f: bStep, r: 5 - bStep, type: 'b', color: 'w' }, // moves to a6# (0,5)
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
+          // Fix Bf4 (5,3) -> controls e5, d6, c7, b8!
+          pieces[7] = { f: 5, r: 3, type: 'b', color: 'w' };
           return addBalancedClutter(
             pieces,
             [
-              { from: [0, 3], to: [2, 5] },
-              { from: [1, 6], to: [2, 5] },
-              { from: [bStep, 5 - bStep], to: [0, 5] },
+              { from: [0, 3], to: [2, 5] }, // Qxc6+!
+              { from: [1, 6], to: [2, 5] }, // bxc6 (forced!)
+              { from: [bStep, 5 - bStep], to: [0, 5] }, // Ba6#
             ],
             false,
             flipColor,

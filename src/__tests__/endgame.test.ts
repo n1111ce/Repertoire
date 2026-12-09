@@ -94,6 +94,33 @@ describe('Tactical Motifs & Procedural Generator', () => {
     expect(backRank.generate(1).moves.length).toBe(1);
     expect(backRank.generate(2).moves.length).toBe(3);
     expect(backRank.generate(3).moves.length).toBe(5);
+
+    // Strictly verify Back-Rank L2: NO opponent piece can capture the checking rook & material is balanced!
+    const VAL: Record<string, number> = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+    for (let i = 0; i < 15; i++) {
+      const m = backRank.generate(2);
+      const c = new Chess(m.fen);
+      let wMat = 0, bMat = 0;
+      for (const row of c.board()) {
+        for (const cell of row) {
+          if (!cell) continue;
+          if (cell.color === 'w') wMat += VAL[cell.type];
+          else bMat += VAL[cell.type];
+        }
+      }
+      expect(Math.abs(wMat - bMat), `Back-Rank L2 #${i} should be material balanced`).toBeLessThanOrEqual(200);
+
+      // Play move 1 -> EVERY legal opponent reply must allow Mate in 1!
+      c.move(m.moves[0]);
+      const oppReplies = c.moves({ verbose: true });
+      expect(oppReplies.length).toBeGreaterThan(0);
+      for (const reply of oppReplies) {
+        c.move(reply);
+        const canMateIn1 = c.moves().some((san) => san.endsWith('#'));
+        expect(canMateIn1, `Back-Rank L2 #${i}: reply ${reply.san} must still lose to mate in 1`).toBe(true);
+        c.undo();
+      }
+    }
   });
 });
 
