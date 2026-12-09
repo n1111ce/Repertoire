@@ -77,7 +77,21 @@ describe('Tactical Motifs & Procedural Generator', () => {
             m.side === 'white' ? 'w' : 'b'
           );
 
-          for (const san of m.moves) {
+          for (let stepIdx = 0; stepIdx < m.moves.length; stepIdx++) {
+            const san = m.moves[stepIdx];
+            // Universal Mate-in-2 soundness guard: if 1 ply remains after opponent's reply,
+            // EVERY legal opponent move must allow Mate in 1 (no unverified fallbacks!)
+            if (recipe.isMate && stepIdx % 2 === 1 && stepIdx === m.moves.length - 2) {
+              for (const opp of chess.moves({ verbose: true })) {
+                chess.move(opp);
+                const matesIn1 = chess.moves().some((s) => s.endsWith('#'));
+                expect(
+                  matesIn1,
+                  `${recipe.id} L${diff}#${i}: opponent reply ${opp.san} escapes mate!`
+                ).toBe(true);
+                chess.undo();
+              }
+            }
             const played = chess.move(san);
             expect(played, `${recipe.id} L${diff}#${i}: move ${san} must be legal`).not.toBeNull();
           }

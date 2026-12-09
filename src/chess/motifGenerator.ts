@@ -666,7 +666,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             ]);
             const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
               { f: 6, r: 7, type: 'k', color: 'b' },
-              { f: 5, r: 7, type: 'r', color: 'b' }, // blocks f8 so Kh8 is forced!
+              { f: 5, r: 7, type: 'b', color: 'b' }, // Bishop on f8 blocks f8 and CANNOT capture on f6!
               { f: nf, r: nr, type: 'n', color: 'w' },
               { f: rf, r: 6, type: 'r', color: 'w' }, // slides across rank 7 to h7#
               { f: 6, r: 0, type: 'k', color: 'w' },
@@ -677,7 +677,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
               pieces,
               [
                 { from: [nf, nr], to: [5, 5] }, // Nf6+
-                { from: [6, 7], to: [7, 7] },   // Kh8 (forced!)
+                { from: [6, 7], to: [7, 7] },   // Kh8 (ONLY legal move!)
                 { from: [rf, 6], to: [7, 6] },  // Rh7#
               ],
               mirrorH,
@@ -687,7 +687,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             );
           },
           {
-            fen: '5rk1/R7/8/3N4/8/8/5PP1/6K1 w - - 0 1',
+            fen: '5bk1/R7/8/3N4/8/8/5PP1/6K1 w - - 0 1',
             side: 'white',
             moves: ['Nf6+', 'Kh8', 'Rh7#'],
           },
