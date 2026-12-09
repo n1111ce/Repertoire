@@ -3,6 +3,7 @@ import { Chess } from 'chess.js';
 import { ENDGAME_COURSES, ENDGAME_DRILLS } from '../chess/endgames';
 import { findBestEndgameMove } from '../chess/endgameAi';
 import { MOTIF_COURSES, MOTIF_DRILLS } from '../chess/motifs';
+import { MOTIF_RECIPES } from '../chess/motifGenerator';
 import { createRepertoireFromPgn } from '../chess/pgn';
 import { buildPracticeLines } from '../srs/scheduler';
 
@@ -40,8 +41,8 @@ describe('Endgame Courses & AI', () => {
   });
 });
 
-describe('Tactical Motifs & Patterns', () => {
-  it('verifies every motif FEN and full move sequence is legal and mates when flagged', () => {
+describe('Tactical Motifs & Procedural Generator', () => {
+  it('verifies every static motif fallback is legal and mates when flagged', () => {
     expect(MOTIF_COURSES.length).toBe(4);
     expect(MOTIF_DRILLS.length).toBeGreaterThanOrEqual(16);
 
@@ -57,6 +58,33 @@ describe('Tactical Motifs & Patterns', () => {
       if (motif.isMate) {
         expect(chess.isCheckmate(), `${motif.id} should end in checkmate`).toBe(true);
       }
+    }
+  });
+
+  it('generates 15 valid, diverse procedural puzzles per motif recipe (255 total)', () => {
+    expect(MOTIF_RECIPES.length).toBe(17);
+
+    for (const recipe of MOTIF_RECIPES) {
+      const uniqueFens = new Set<string>();
+      for (let i = 0; i < 15; i++) {
+        const m = recipe.generate();
+        uniqueFens.add(m.fen);
+
+        const chess = new Chess(m.fen);
+        expect(chess.isGameOver(), `${recipe.id}#${i} should not be over`).toBe(false);
+        expect(chess.turn(), `${recipe.id}#${i} turn matches side`).toBe(
+          m.side === 'white' ? 'w' : 'b'
+        );
+
+        for (const san of m.moves) {
+          const played = chess.move(san);
+          expect(played, `${recipe.id}#${i}: move ${san} must be legal`).not.toBeNull();
+        }
+        if (recipe.isMate) {
+          expect(chess.isCheckmate(), `${recipe.id}#${i} must end in checkmate`).toBe(true);
+        }
+      }
+      expect(uniqueFens.size, `${recipe.id} should generate diverse positions`).toBeGreaterThanOrEqual(3);
     }
   });
 });

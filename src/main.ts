@@ -59,10 +59,13 @@ import {
 import { evaluateEndgame, findBestEndgameMove } from './chess/endgameAi';
 import {
   MOTIF_COURSES,
-  MOTIF_DRILLS,
   type MotifCourseId,
-  type MotifDrill,
 } from './chess/motifs';
+import {
+  MOTIF_RECIPES,
+  generateMotifById,
+  type GeneratedMotif,
+} from './chess/motifGenerator';
 import { playSound, triggerHaptic } from './audio/sound';
 import { ICONS } from './ui/icons';
 import {
@@ -123,14 +126,15 @@ interface AppState {
   endgameHintShapes: DrawShape[];
   endgameThinking: boolean;
 
-  // Tactical Motif state
+  // Tactical Motif state (procedurally generated!)
   solvedMotifs: string[];
-  motifDrill: MotifDrill;
+  motifDrill: GeneratedMotif;
   motifFen: string;
   motifStep: number;
   motifLastMove: [Key, Key] | undefined;
   motifStatus: 'playing' | 'won';
   motifHintShapes: DrawShape[];
+  motifStreak: number;
 
   // Learn Hub navigation
   learnTab: 'endgames' | 'motifs';
@@ -143,6 +147,8 @@ interface AppState {
   toastText: string | null;
   updateStatus: string;
 }
+
+const initialMotif = generateMotifById(MOTIF_RECIPES[0].id);
 
 const state: AppState = {
   repertoires: [],
@@ -177,12 +183,13 @@ const state: AppState = {
   endgameThinking: false,
 
   solvedMotifs: [],
-  motifDrill: MOTIF_DRILLS[0],
-  motifFen: MOTIF_DRILLS[0].fen,
+  motifDrill: initialMotif,
+  motifFen: initialMotif.fen,
   motifStep: 0,
   motifLastMove: undefined,
   motifStatus: 'playing',
   motifHintShapes: [],
+  motifStreak: 0,
 
   learnTab: 'endgames',
   selectedEndgameCourse: null,
@@ -699,31 +706,31 @@ function showEndgameHint(): void {
   syncBoard();
 }
 
-/* ---------- Tactical Motif Engine ---------- */
+/* ---------- Tactical Motif Engine (Procedural Infinite Examples) ---------- */
 
-function startMotifDrill(drill: MotifDrill): void {
+function startMotifRecipe(recipeId: string, resetStreak = false): void {
+  const generated = generateMotifById(recipeId);
   state.mode = 'motif';
   state.lastLearnMode = 'motif';
-  state.motifDrill = drill;
-  state.motifFen = drill.fen;
+  state.motifDrill = generated;
+  state.motifFen = generated.fen;
   state.motifStep = 0;
   state.motifLastMove = undefined;
   state.motifStatus = 'playing';
   state.motifHintShapes = [];
+  if (resetStreak) state.motifStreak = 0;
   state.locked = false;
   renderAll();
 }
 
-function nextMotifDrill(): void {
-  const sameCourse = MOTIF_DRILLS.filter((d) => d.courseId === state.motifDrill.courseId);
-  const pool = sameCourse.length > 0 ? sameCourse : MOTIF_DRILLS;
-  const idx = pool.findIndex((d) => d.id === state.motifDrill.id);
-  startMotifDrill(pool[(idx + 1) % pool.length]);
+function nextMotifExample(): void {
+  // Generate a brand-new randomized example of the SAME motif!
+  startMotifRecipe(state.motifDrill.recipeId, false);
 }
 
-async function markMotifSolved(id: string): Promise<void> {
-  if (!state.solvedMotifs.includes(id)) {
-    state.solvedMotifs.push(id);
+async function markMotifSolved(recipeId: string): Promise<void> {
+  if (!state.solvedMotifs.includes(recipeId)) {
+    state.solvedMotifs.push(recipeId);
     await saveSolvedMotifs(state.solvedMotifs);
   }
 }
@@ -774,9 +781,10 @@ function handleMotifMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'):
 
   if (state.motifStep >= state.motifDrill.moves.length || chess.isCheckmate()) {
     state.motifStatus = 'won';
+    state.motifStreak++;
     triggerHaptic('success', state.settings.hapticsEnabled);
     flashFeedback('correct', chess.isCheckmate() ? 'Checkmate!' : 'Solved!');
-    void markMotifSolved(state.motifDrill.id);
+    void markMotifSolved(state.motifDrill.recipeId);
     renderAll();
     return;
   }
@@ -785,10 +793,10 @@ function handleMotifMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'):
   state.locked = true;
   renderAll();
 
-  const drillId = state.motifDrill.id;
+  const expectedFenBefore = state.motifFen;
   const replySan = state.motifDrill.moves[state.motifStep];
   window.setTimeout(() => {
-    if (state.mode !== 'motif' || state.motifDrill.id !== drillId) return;
+    if (state.mode !== 'motif' || state.motifFen !== expectedFenBefore) return;
     const c2 = new Chess(state.motifFen);
     const reply = c2.move(replySan);
     if (reply) {
@@ -888,12 +896,10 @@ function syncBoard(): void {
         free: false,
         dests: canMove ? getLegalDests(state.endgameFen) : new Map(),
       },
-      drawable: {
-        enabled: true,
-        shapes: [],
-        autoShapes: state.endgameHintShapes,
-      },
+      drawable: { enabled: false },
     });
+    cg.setShapes([]);
+    cg.setAutoShapes(state.endgameHintShapes);
     return;
   }
 
@@ -915,12 +921,10 @@ function syncBoard(): void {
         free: false,
         dests: canMove ? getLegalDests(state.motifFen) : new Map(),
       },
-      drawable: {
-        enabled: true,
-        shapes: [],
-        autoShapes: state.motifHintShapes,
-      },
+      drawable: { enabled: false },
     });
+    cg.setShapes([]);
+    cg.setAutoShapes(state.motifHintShapes);
     return;
   }
 
@@ -933,8 +937,10 @@ function syncBoard(): void {
       lastMove: undefined,
       check: false,
       movable: { color: undefined, dests: new Map() },
-      drawable: { autoShapes: [], shapes: [] },
+      drawable: { enabled: false },
     });
+    cg.setShapes([]);
+    cg.setAutoShapes([]);
     return;
   }
 
@@ -968,12 +974,10 @@ function syncBoard(): void {
         free: false,
         dests: getLegalDests(node.fen),
       },
-      drawable: {
-        enabled: true,
-        shapes: toCgShapes(node.shapes),
-        autoShapes: childArrows,
-      },
+      drawable: { enabled: true },
     });
+    cg.setShapes(toCgShapes(node.shapes));
+    cg.setAutoShapes(childArrows);
   } else {
     const nodeId = currentPracticeNodeId();
     const node = nodeId ? rep.nodes[nodeId] : rep.nodes[rep.rootId];
@@ -997,12 +1001,10 @@ function syncBoard(): void {
         free: false,
         dests: isUsersTurn ? getLegalDests(node.fen) : new Map(),
       },
-      drawable: {
-        enabled: true,
-        shapes: [],
-        autoShapes: state.showingHint ? buildExpectedHintArrow(rep) : [],
-      },
+      drawable: { enabled: false },
     });
+    cg.setShapes([]);
+    cg.setAutoShapes(state.showingHint ? buildExpectedHintArrow(rep) : []);
   }
 }
 
@@ -1132,7 +1134,7 @@ function renderTopbar(): void {
   } else if (state.mode === 'motif') {
     pillSide = state.motifDrill.side;
     pillName = state.motifDrill.name;
-    pillBadge = state.solvedMotifs.includes(state.motifDrill.id)
+    pillBadge = state.solvedMotifs.includes(state.motifDrill.recipeId)
       ? `<span class="solved-check"><span class="ico">${ICONS.check}</span></span>`
       : '';
   }
@@ -1194,7 +1196,7 @@ function renderTopbar(): void {
     if (state.mode === 'endgame') {
       startEndgameDrill(state.endgameDrill);
     } else {
-      startMotifDrill(state.motifDrill);
+      startMotifRecipe(state.motifDrill.recipeId, false);
     }
   });
 
@@ -1296,7 +1298,7 @@ function renderPanel(): void {
       renderOverlayParts();
     });
     document.getElementById('btn-sub-motifs')?.addEventListener('click', () => {
-      startMotifDrill(state.motifDrill);
+      startMotifRecipe(state.motifDrill.recipeId, false);
     });
     document.getElementById('btn-eg-hint')?.addEventListener('click', showEndgameHint);
     document.getElementById('btn-eg-undo')?.addEventListener('click', undoEndgameMove);
@@ -1313,12 +1315,12 @@ function renderPanel(): void {
     return;
   }
 
-  // ========== MOTIF MODE ==========
+  // ========== MOTIF MODE (Procedural Infinite Examples) ==========
   if (state.mode === 'motif') {
     const drill = state.motifDrill;
-    const courseDrills = MOTIF_DRILLS.filter((d) => d.courseId === drill.courseId);
-    const solvedInCourse = courseDrills.filter((d) => state.solvedMotifs.includes(d.id)).length;
-    const pct = courseDrills.length > 0 ? Math.round((solvedInCourse / courseDrills.length) * 100) : 0;
+    const courseRecipes = MOTIF_RECIPES.filter((d) => d.courseId === drill.courseId);
+    const solvedInCourse = courseRecipes.filter((d) => state.solvedMotifs.includes(d.id)).length;
+    const pct = courseRecipes.length > 0 ? Math.round((solvedInCourse / courseRecipes.length) * 100) : 0;
     if (progressFill) progressFill.style.width = `${pct}%`;
 
     const totalUserMoves = Math.ceil(drill.moves.length / 2);
@@ -1331,8 +1333,8 @@ function renderPanel(): void {
           <div class="done-icon"><span class="ico">${ICONS.check}</span></div>
           <div class="done-title">${drill.isMate ? 'Checkmate!' : 'Pattern solved!'}</div>
           <div class="row">
-            <button class="btn" id="btn-mt-retry">Replay</button>
-            <button class="btn btn-primary" id="btn-mt-next">Next Pattern</button>
+            <button class="btn btn-primary" id="btn-mt-next">Next Example</button>
+            <button class="btn" id="btn-mt-switch">Courses</button>
           </div>
         </div>
       `;
@@ -1346,6 +1348,7 @@ function renderPanel(): void {
           <div class="stat-chips">
             <span class="stat-chip accent">${drill.isMate ? 'Mate' : 'Tactic'}</span>
             <span class="stat-chip">${doneUserMoves}/${totalUserMoves}</span>
+            ${state.motifStreak > 0 ? `<span class="stat-chip">×${state.motifStreak}</span>` : ''}
           </div>
           <div class="filter-pills">
             <button class="filter-pill" id="btn-sub-endgames">Endgames</button>
@@ -1358,14 +1361,14 @@ function renderPanel(): void {
 
     lowerStrip.innerHTML =
       state.motifStatus === 'playing'
-        ? `<span class="turn-hint"><span class="side-dot ${drill.side}"></span>Find the best move</span>`
+        ? `<span class="turn-hint"><span class="side-dot ${drill.side}"></span>${drill.side === 'white' ? 'White' : 'Black'} to move</span>`
         : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Pattern solved!'}</span>`;
 
     actionBar.innerHTML = `
       <button class="icon-btn" id="btn-mt-hint" title="Hint" ${state.motifStatus !== 'playing' || state.locked ? 'disabled' : ''}>
         <span class="ico">${ICONS.hint}</span>
       </button>
-      <button class="icon-btn" id="btn-mt-restart" title="Restart">
+      <button class="icon-btn" id="btn-mt-new" title="New Example">
         <span class="ico">${ICONS.refresh}</span>
       </button>
       <button class="icon-btn" id="btn-mt-courses" title="Courses">
@@ -1383,9 +1386,14 @@ function renderPanel(): void {
       renderOverlayParts();
     });
     document.getElementById('btn-mt-hint')?.addEventListener('click', showMotifHint);
-    document.getElementById('btn-mt-restart')?.addEventListener('click', () => startMotifDrill(drill));
-    document.getElementById('btn-mt-retry')?.addEventListener('click', () => startMotifDrill(drill));
-    document.getElementById('btn-mt-next')?.addEventListener('click', nextMotifDrill);
+    document.getElementById('btn-mt-new')?.addEventListener('click', nextMotifExample);
+    document.getElementById('btn-mt-next')?.addEventListener('click', nextMotifExample);
+    document.getElementById('btn-mt-switch')?.addEventListener('click', () => {
+      state.learnTab = 'motifs';
+      state.selectedMotifCourse = drill.courseId;
+      state.modal = 'learnHub';
+      renderOverlayParts();
+    });
     document.getElementById('btn-mt-courses')?.addEventListener('click', () => {
       state.learnTab = 'motifs';
       state.selectedMotifCourse = null;
@@ -1738,22 +1746,22 @@ function renderLearnHubSheet(): string {
     `;
   }
 
-  // Step 2: Inside a Motif Course -> Show Key Ideas + Patterns
+  // Step 2: Inside a Motif Course -> Show Key Ideas + Procedural Patterns
   if (state.learnTab === 'motifs' && state.selectedMotifCourse) {
     const course = MOTIF_COURSES.find((c) => c.id === state.selectedMotifCourse)!;
-    const drills = MOTIF_DRILLS.filter((d) => d.courseId === course.id);
+    const recipes = MOTIF_RECIPES.filter((d) => d.courseId === course.id);
     const ideasHtml = course.ideas.map((idea) => `<li>${esc(idea)}</li>`).join('');
-    const rowsHtml = drills
+    const rowsHtml = recipes
       .map((d) => {
         const solved = state.solvedMotifs.includes(d.id);
-        const active = state.mode === 'motif' && state.motifDrill.id === d.id;
+        const active = state.mode === 'motif' && state.motifDrill.recipeId === d.id;
         return `
           <div class="rep-row ${active ? 'active' : ''}" data-select-mt="${d.id}">
-            <span class="side-dot ${d.side}"></span>
+            <span class="ico" style="color:var(--amber);">${ICONS.bolt}</span>
             <div class="rep-row-main">
               <div class="rep-row-name">${esc(d.name)}</div>
             </div>
-            <span class="goal-tag">${d.isMate ? 'Mate' : 'Tactic'}</span>
+            <span class="goal-tag">∞ ${d.isMate ? 'Mate' : 'Tactic'}</span>
             ${solved ? `<span class="solved-check"><span class="ico">${ICONS.check}</span></span>` : ''}
           </div>
         `;
@@ -1800,7 +1808,7 @@ function renderLearnHubSheet(): string {
         }).join('') +
         `<button class="btn" style="margin-top:4px;" id="btn-open-custom-fen"><span class="ico">${ICONS.plus}</span> Custom Endgame FEN</button>`
       : MOTIF_COURSES.map((c) => {
-          const all = MOTIF_DRILLS.filter((d) => d.courseId === c.id);
+          const all = MOTIF_RECIPES.filter((d) => d.courseId === c.id);
           const solved = all.filter((d) => state.solvedMotifs.includes(d.id)).length;
           return `
             <div class="course-card" data-open-mt-course="${c.id}">
@@ -2147,10 +2155,10 @@ function wireOverlayEvents(): void {
 
   document.querySelectorAll<HTMLElement>('[data-select-mt]').forEach((row) => {
     row.addEventListener('click', () => {
-      const drill = MOTIF_DRILLS.find((d) => d.id === row.dataset.selectMt);
-      if (!drill) return;
+      const id = row.dataset.selectMt;
+      if (!id) return;
       state.modal = 'none';
-      startMotifDrill(drill);
+      startMotifRecipe(id, true);
     });
   });
 
