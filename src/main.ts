@@ -65,6 +65,7 @@ import {
 import {
   MOTIF_RECIPES,
   generateMotifById,
+  generateStockfishVerifiedMotif,
   type GeneratedMotif,
   type MotifDifficulty,
 } from './chess/motifGenerator';
@@ -733,16 +734,46 @@ function showEndgameHint(): void {
 
 /* ---------- Tactical Motif Engine (Stockfish 19 + Procedural Infinite Examples) ---------- */
 
-function formatEvalBadge(userCp: number, userMate: number | null): string {
-  if (userMate !== null && userMate > 0) return `M${userMate}`;
-  const pawns = (userCp / 100).toFixed(1);
-  return userCp >= 0 ? `+${pawns}` : pawns;
+let motifPrefetch: { key: string; motif: GeneratedMotif } | null = null;
+let motifPrefetchTimer: number | null = null;
+let motifLoadSeq = 0;
+
+function cancelMotifPrefetch(): void {
+  if (motifPrefetchTimer !== null) {
+    window.clearTimeout(motifPrefetchTimer);
+    motifPrefetchTimer = null;
+  }
 }
 
-function startMotifRecipe(recipeId: string, resetStreak = false): void {
-  stockfish.stop();
-  void stockfish.warmup();
-  const generated = generateMotifById(recipeId, state.motifDifficulty);
+function scheduleMotifPrefetch(recipeId: string, difficulty: MotifDifficulty): void {
+  cancelMotifPrefetch();
+  const key = `${recipeId}:${difficulty}`;
+  motifPrefetchTimer = window.setTimeout(() => {
+    motifPrefetchTimer = null;
+    if (
+      state.mode !== 'motif' ||
+      state.motifThinking ||
+      state.locked ||
+      state.motifDrill.recipeId !== recipeId ||
+      state.motifDifficulty !== difficulty
+    ) {
+      return;
+    }
+    const seqAtStart = motifLoadSeq;
+    void generateStockfishVerifiedMotif(recipeId, difficulty).then((motif) => {
+      if (
+        seqAtStart === motifLoadSeq &&
+        state.mode === 'motif' &&
+        state.motifDrill.recipeId === recipeId &&
+        state.motifDifficulty === difficulty
+      ) {
+        motifPrefetch = { key, motif };
+      }
+    });
+  }, 180);
+}
+
+function applyGeneratedMotif(generated: GeneratedMotif, resetStreak: boolean): void {
   state.mode = 'motif';
   state.lastLearnMode = 'motif';
   state.motifDrill = generated;
@@ -753,10 +784,48 @@ function startMotifRecipe(recipeId: string, resetStreak = false): void {
   state.motifStatus = 'playing';
   state.motifHintShapes = [];
   state.motifThinking = false;
-  state.motifEvalText = '';
+  state.motifEvalText = generated.verifiedEval ?? '';
   if (resetStreak) state.motifStreak = 0;
   state.locked = false;
   renderAll();
+  scheduleMotifPrefetch(generated.recipeId, generated.difficulty);
+}
+
+function formatEvalBadge(userCp: number, userMate: number | null): string {
+  if (userMate !== null && userMate > 0) return `M${userMate}`;
+  const pawns = (userCp / 100).toFixed(1);
+  return userCp >= 0 ? `+${pawns}` : pawns;
+}
+
+function startMotifRecipe(recipeId: string, resetStreak = false): void {
+  const seq = ++motifLoadSeq;
+  cancelMotifPrefetch();
+  stockfish.stop();
+  void stockfish.warmup();
+
+  const key = `${recipeId}:${state.motifDifficulty}`;
+  if (motifPrefetch && motifPrefetch.key === key) {
+    const cached = motifPrefetch.motif;
+    motifPrefetch = null;
+    applyGeneratedMotif(cached, resetStreak);
+    return;
+  }
+
+  motifPrefetch = null;
+  state.mode = 'motif';
+  state.lastLearnMode = 'motif';
+  state.motifStatus = 'playing';
+  state.motifHintShapes = [];
+  state.motifThinking = true;
+  state.motifEvalText = 'SF19…';
+  state.locked = true;
+  if (resetStreak) state.motifStreak = 0;
+  renderAll();
+
+  void generateStockfishVerifiedMotif(recipeId, state.motifDifficulty).then((generated) => {
+    if (seq !== motifLoadSeq || state.mode !== 'motif') return;
+    applyGeneratedMotif(generated, resetStreak);
+  });
 }
 
 function nextMotifExample(): void {

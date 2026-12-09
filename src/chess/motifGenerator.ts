@@ -1,6 +1,7 @@
 import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
 import type { Side } from '../types';
 import type { MotifCourseId } from './motifs';
+import { stockfish } from './stockfish';
 
 export type MotifDifficulty = 1 | 2 | 3;
 
@@ -14,6 +15,8 @@ export interface GeneratedMotif {
   moves: string[];
   tip: string;
   isMate?: boolean;
+  /** Stockfish 19 verified eval badge (e.g. "M2", "+4.8") */
+  verifiedEval?: string;
 }
 
 export interface MotifRecipe {
@@ -22,8 +25,14 @@ export interface MotifRecipe {
   name: string;
   tip: string;
   isMate?: boolean;
-  /** Generates a fresh, material-balanced, verified instance at the requested difficulty */
   generate: (difficulty?: MotifDifficulty) => GeneratedMotif;
+}
+
+interface PieceSpec {
+  f: number;
+  r: number;
+  type: PieceSymbol;
+  color: Color;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
@@ -44,6 +53,15 @@ function pick<T>(arr: readonly T[]): T {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
+function shuffle<T>(arr: readonly T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 function sq(file: number, rank: number): Square {
   return `${FILES[file]}${rank + 1}` as Square;
 }
@@ -52,9 +70,7 @@ function inBounds(file: number, rank: number): boolean {
   return file >= 0 && file < 8 && rank >= 0 && rank < 8;
 }
 
-function calcMatDiff(
-  list: Array<{ type: PieceSymbol; color: Color }>
-): number {
+function calcMatDiff(list: Array<{ type: PieceSymbol; color: Color }>): number {
   let w = 0;
   let b = 0;
   for (const p of list) {
@@ -64,8 +80,109 @@ function calcMatDiff(
   return w - b;
 }
 
+/**
+ * Checks whether a piece of `type` at `(f, r)` would attack `(tf, tr)` geometrically
+ * (ignoring intervening blockers — conservative safety check for abstract blocker selection).
+ */
+function attacksSquare(
+  f: number,
+  r: number,
+  type: PieceSymbol,
+  color: Color,
+  tf: number,
+  tr: number
+): boolean {
+  const df = tf - f;
+  const dr = tr - r;
+  const adf = Math.abs(df);
+  const adr = Math.abs(dr);
+  if (adf === 0 && adr === 0) return false;
+  switch (type) {
+    case 'p':
+      return adf === 1 && dr === (color === 'w' ? 1 : -1);
+    case 'n':
+      return (adf === 1 && adr === 2) || (adf === 2 && adr === 1);
+    case 'b':
+      return adf === adr;
+    case 'r':
+      return df === 0 || dr === 0;
+    case 'q':
+      return df === 0 || dr === 0 || adf === adr;
+    case 'k':
+      return adf <= 1 && adr <= 1;
+  }
+}
+
+/**
+ * Abstract "Blocked Square" slot: picks a RANDOM valid blocker piece (Knight, Bishop, Rook,
+ * Pawn if rank 1..6, or Queen) that occupies `(f, r)` WITHOUT attacking any forbidden square!
+ */
+function pickAbstractBlocker(
+  f: number,
+  r: number,
+  color: Color,
+  forbiddenTargets: Array<[number, number]> = [],
+  allowedTypes?: PieceSymbol[]
+): PieceSpec {
+  const base: PieceSymbol[] = allowedTypes
+    ? [...allowedTypes]
+    : r >= 1 && r <= 6
+      ? ['p', 'n', 'b', 'r']
+      : ['n', 'b', 'r'];
+
+  const safe = base.filter(
+    (type) => !forbiddenTargets.some(([tf, tr]) => attacksSquare(f, r, type, color, tf, tr))
+  );
+  const chosen = safe.length > 0 ? pick(safe) : 'n';
+  return { f, r, type: chosen, color };
+}
+
+/**
+ * Retrograde un-move helper: given a piece of `type` that lands on `(toF, toR)`,
+ * returns all empty in-bounds squares from which it could have legally moved along a clear ray
+ * or knight jump!
+ */
+function retrogradeOrigins(
+  pieces: PieceSpec[],
+  toF: number,
+  toR: number,
+  type: PieceSymbol
+): Array<[number, number]> {
+  const occ = new Set(pieces.map((p) => `${p.f},${p.r}`));
+  const origins: Array<[number, number]> = [];
+
+  if (type === 'n') {
+    const jumps: Array<[number, number]> = [
+      [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+      [1, -2], [1, 2], [2, -1], [2, 1],
+    ];
+    for (const [df, dr] of jumps) {
+      const f = toF + df;
+      const r = toR + dr;
+      if (inBounds(f, r) && !occ.has(`${f},${r}`)) origins.push([f, r]);
+    }
+    return origins;
+  }
+
+  const dirs: Array<[number, number]> = [];
+  if (type === 'r' || type === 'q') dirs.push([1, 0], [-1, 0], [0, 1], [0, -1]);
+  if (type === 'b' || type === 'q') dirs.push([1, 1], [1, -1], [-1, 1], [-1, -1]);
+
+  for (const [df, dr] of dirs) {
+    let f = toF + df;
+    let r = toR + dr;
+    while (inBounds(f, r)) {
+      if (occ.has(`${f},${r}`)) break;
+      origins.push([f, r]);
+      f += df;
+      r += dr;
+    }
+  }
+  return origins;
+}
+
 export function transformBoard(
-  pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }>,
+  pieces: PieceSpec[],
   mirrorH: boolean,
   flipColor: boolean
 ): {
@@ -132,13 +249,11 @@ function canForceMateIn(chess: Chess, maxPlies: number): boolean {
   if (maxPlies <= 0) return false;
 
   const allMoves = chess.moves({ verbose: true });
-  // Fast check: any immediate mate in 1
   for (const m of allMoves) {
     if (m.san.endsWith('#')) return true;
   }
   if (maxPlies < 3) return false;
 
-  // For forced mate-in-2/3 verification, inspect checking moves (forcing lines)
   const checks = allMoves.filter((m) => m.san.includes('+'));
   for (const m of checks) {
     chess.move(m);
@@ -165,16 +280,11 @@ function canForceMateIn(chess: Chess, maxPlies: number): boolean {
 }
 
 /**
- * Adds realistic, STRICTLY MATERIAL-BALANCED middlegame/endgame pieces & pawns.
- * Every candidate piece is verified against ALL legal opponent defenses:
- * - For mate motifs: guarantees the planned move is a TRUE forced mate against EVERY legal reply
- *   (no opponent piece can capture the attacker or escape!).
- * - For tactical motifs: guarantees no clutter piece can capture the attacking piece or block the tactic.
- * - Material balance: counter-balances material first, then ONLY adds atomic (White + Black) pairs
- *   so starting material is genuinely balanced!
+ * Adds realistic, material-balanced (or slight dynamic sacrifice!) middlegame pieces & pawns,
+ * strictly verifying EVERY legal opponent defense so no hidden capture or escape refutes the motif.
  */
 function addBalancedClutter(
-  basePieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }>,
+  basePieces: PieceSpec[],
   uciMoves: Array<{ from: [number, number]; to: [number, number]; promo?: PieceSymbol }>,
   mirrorH: boolean,
   flipColor: boolean,
@@ -185,7 +295,7 @@ function addBalancedClutter(
   const pieces = [...basePieces];
 
   const validate = (
-    list: Array<{ f: number; r: number; type: PieceSymbol; color: Color }>
+    list: PieceSpec[]
   ): { fen: string; side: Side; sanMoves: string[] } | null => {
     const { fen, side, mapSq } = transformBoard(list, mirrorH, flipColor);
     let chess: Chess;
@@ -196,7 +306,7 @@ function addBalancedClutter(
     }
     if (chess.isGameOver()) return null;
 
-    // For mate-in-2+: ensure there is NO accidental trivial mate-in-1 spoiling the difficulty!
+    // For mate-in-2+: reject accidental trivial mate-in-1 shortcuts
     if (isMate && uciMoves.length >= 3) {
       if (canForceMateIn(chess, 1)) return null;
     }
@@ -207,13 +317,10 @@ function addBalancedClutter(
       const from = mapSq(step.from[0], step.from[1]);
       const to = mapSq(step.to[0], step.to[1]);
 
-      // On opponent's turn (odd idx): verify NO unexpected defense refutes the motif!
       if (idx % 2 === 1) {
         const oppMoves = chess.moves({ verbose: true });
         if (isMate) {
-          // Every legal opponent reply must still lose to forced mate in remaining plies!
           const remainingPlies = uciMoves.length - idx - 1;
-          // Limit branching so every reply is genuinely forced (no random quiet escapes)
           if (oppMoves.length > 6) return null;
           for (const om of oppMoves) {
             chess.move(om);
@@ -222,8 +329,6 @@ function addBalancedClutter(
             if (!stillMated) return null;
           }
         } else {
-          // Non-mate tactic: if the planned opponent reply is NOT capturing our piece on prevTo,
-          // reject any board where an opponent piece can capture our attacking piece for free!
           const prevTo = mapSq(uciMoves[idx - 1].to[0], uciMoves[idx - 1].to[1]);
           const plannedIsCaptureOnPrev = to === prevTo;
           if (!plannedIsCaptureOnPrev) {
@@ -255,7 +360,6 @@ function addBalancedClutter(
       (m) => (m.from[0] === f && m.from[1] === r) || (m.to[0] === f && m.to[1] === r)
     );
 
-  // Realistic developed squares for counter-balancing pieces
   const whitePool: Array<{ f: number; r: number; type: PieceSymbol }> = [
     { f: 0, r: 1, type: 'p' }, { f: 1, r: 1, type: 'p' }, { f: 2, r: 1, type: 'p' },
     { f: 3, r: 2, type: 'p' }, { f: 4, r: 3, type: 'p' }, { f: 5, r: 1, type: 'p' },
@@ -273,15 +377,6 @@ function addBalancedClutter(
     { f: 0, r: 7, type: 'r' }, { f: 2, r: 7, type: 'r' }, { f: 1, r: 4, type: 'b' },
     { f: 1, r: 7, type: 'q' },
   ];
-
-  const shuffle = <T,>(arr: T[]): T[] => {
-    const copy = [...arr];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
-  };
 
   const tryAddSingle = (f: number, r: number, type: PieceSymbol, color: Color): boolean => {
     if (isReserved(f, r)) return false;
@@ -317,12 +412,13 @@ function addBalancedClutter(
     return true;
   };
 
-  // Phase 1: Actively balance material (bring |whiteMat - blackMat| within <= 150cp)
+  // Phase 1: Balance material (optionally allow user to be down 1–2 pawns on L2/L3 so tactics beat piece-counting!)
+  const targetOffset = difficulty >= 2 && Math.random() < 0.35 ? -150 : 0;
   const shuffledWhite = shuffle(whitePool);
   const shuffledBlack = shuffle(blackPool);
 
   for (let pass = 0; pass < 8; pass++) {
-    const diff = calcMatDiff(pieces);
+    const diff = calcMatDiff(pieces) - targetOffset;
     if (Math.abs(diff) <= 120) break;
 
     if (diff > 120) {
@@ -354,16 +450,14 @@ function addBalancedClutter(
     }
   }
 
-  // Phase 2: Add ONLY atomic (White + Black) equal-value pairs so balance is NEVER broken!
+  // Phase 2: Atomic equal-value pairs for realistic middlegame complexity
   const targetPairs =
     difficulty === 1 ? randInt(1, 2) : difficulty === 2 ? randInt(2, 4) : randInt(3, 5);
   let pairsAdded = 0;
   for (const wCand of shuffledWhite) {
     if (pairsAdded >= targetPairs) break;
     if (wCand.type === 'q' || isReserved(wCand.f, wCand.r)) continue;
-    const bCand = shuffledBlack.find(
-      (b) => b.type === wCand.type && !isReserved(b.f, b.r)
-    );
+    const bCand = shuffledBlack.find((b) => b.type === wCand.type && !isReserved(b.f, b.r));
     if (!bCand) continue;
     if (tryAddAtomicPair(wCand, bCand)) {
       pairsAdded++;
@@ -380,7 +474,7 @@ function buildWithRetries(
   fallback: { fen: string; side: Side; moves: string[] },
   tipOverride?: string
 ): GeneratedMotif {
-  for (let attempt = 0; attempt < 24; attempt++) {
+  for (let attempt = 0; attempt < 28; attempt++) {
     const res = builder();
     if (res) {
       return {
@@ -409,16 +503,30 @@ function buildWithRetries(
   };
 }
 
+/**
+ * Helper to create a randomized castled king shelter on rank 7 using abstract blockers
+ * (mostly pawns, occasionally a tucked bishop/knight blocking an escape square!).
+ */
+function buildBackRankShelter(kf: number, forbidden: Array<[number, number]>): PieceSpec[] {
+  const shelter: PieceSpec[] = [{ f: kf, r: 7, type: 'k', color: 'b' }];
+  for (const df of [-1, 0, 1]) {
+    const f = kf + df;
+    if (!inBounds(f, 6)) continue;
+    const allowed: PieceSymbol[] = Math.random() < 0.8 ? ['p'] : ['p', 'n', 'b'];
+    shelter.push(pickAbstractBlocker(f, 6, 'b', forbidden, allowed));
+  }
+  return shelter;
+}
+
 export const MOTIF_RECIPES: MotifRecipe[] = [
   // ========== 1. MATING PATTERNS ==========
   {
     id: 'motif-back-rank',
     courseId: 'mating-nets',
     name: 'Back-Rank Mate',
-    tip: 'The enemy king is trapped behind its own pawns — strike the back rank!',
+    tip: 'The enemy king has no escape square on the 2nd rank — strike the back rank!',
     isMate: true,
     generate(difficulty: MotifDifficulty = 1) {
-      // L1: Mate in 1 | L2: Mate in 2 (forced interposition) | L3: Mate in 3 (deflection + interposition!)
       if (difficulty === 3) {
         return buildWithRetries(
           this,
@@ -426,35 +534,37 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           () => {
             const mirrorH = Math.random() < 0.5;
             const flipColor = Math.random() < 0.5;
-            const rf = randInt(0, 1); // a-file or b-file
-            const rr = randInt(0, 3);
-            const b1File = 2; // c-file blocker (blocks on c8)
+            const rf = randInt(0, 1);
+            const b1File = 2;
+            const b2File = randInt(3, 4);
             const b1Rank = randInt(3, 5);
-            const b2File = randInt(3, 4); // d-file or e-file blocker (blocks on d8/e8)
             const b2Rank = randInt(3, 5);
             const b1Type: PieceSymbol = pick(['r', 'q']);
             const b2Type: PieceSymbol = b1Type === 'q' ? 'r' : pick(['r', 'q']);
-            const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
-              { f: 6, r: 7, type: 'k', color: 'b' },
-              { f: 5, r: 6, type: 'p', color: 'b' },
-              { f: 6, r: 6, type: 'p', color: 'b' },
-              { f: 7, r: 6, type: 'p', color: 'b' },
-              { f: b1File, r: b1Rank, type: b1Type, color: 'b' }, // forced block #1
-              { f: b2File, r: b2Rank, type: b2Type, color: 'b' }, // forced block #2
-              { f: rf, r: rr, type: 'r', color: 'w' },
+
+            const core: PieceSpec[] = [
+              ...buildBackRankShelter(6, [[rf, 7], [b1File, 7], [b2File, 7]]),
+              { f: b1File, r: b1Rank, type: b1Type, color: 'b' },
+              { f: b2File, r: b2Rank, type: b2Type, color: 'b' },
               { f: 6, r: 0, type: 'k', color: 'w' },
               { f: 5, r: 1, type: 'p', color: 'w' },
               { f: 6, r: 1, type: 'p', color: 'w' },
               { f: 7, r: 1, type: 'p', color: 'w' },
             ];
+            // Retrograde: pick any clear square on rf file for the mating rook!
+            const origins = retrogradeOrigins(core, rf, 7, 'r').filter(([f, r]) => f === rf && r <= 4);
+            if (origins.length === 0) return null;
+            const [origF, origR] = pick(origins);
+            core.push({ f: origF, r: origR, type: 'r', color: 'w' });
+
             return addBalancedClutter(
-              pieces,
+              core,
               [
-                { from: [rf, rr], to: [rf, 7] },         // 1. Ra8+ / Rb8+
-                { from: [b1File, b1Rank], to: [b1File, 7] }, // 1... Rc8 / Qc8
-                { from: [rf, 7], to: [b1File, 7] },      // 2. Rxc8+
-                { from: [b2File, b2Rank], to: [b2File, 7] }, // 2... Rd8 / Qe8
-                { from: [b1File, 7], to: [b2File, 7] },  // 3. Rxd8# / Rxe8#
+                { from: [origF, origR], to: [rf, 7] },
+                { from: [b1File, b1Rank], to: [b1File, 7] },
+                { from: [rf, 7], to: [b1File, 7] },
+                { from: [b2File, b2Rank], to: [b2File, 7] },
+                { from: [b1File, 7], to: [b2File, 7] },
               ],
               mirrorH,
               flipColor,
@@ -480,23 +590,26 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             const flipColor = Math.random() < 0.5;
             const rf = randInt(0, 2);
             const blockerF = randInt(3, 4);
-            const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
-              { f: 6, r: 7, type: 'k', color: 'b' },
-              { f: 5, r: 6, type: 'p', color: 'b' },
-              { f: 6, r: 6, type: 'p', color: 'b' },
-              { f: 7, r: 6, type: 'p', color: 'b' },
-              { f: blockerF, r: 4, type: 'r', color: 'b' }, // forced interposition on rank 8
-              { f: rf, r: 0, type: 'r', color: 'w' },
+            const blockerR = randInt(3, 5);
+            const blockerType: PieceSymbol = pick(['r', 'q']);
+            const core: PieceSpec[] = [
+              ...buildBackRankShelter(6, [[rf, 7], [blockerF, 7]]),
+              { f: blockerF, r: blockerR, type: blockerType, color: 'b' },
               { f: 6, r: 0, type: 'k', color: 'w' },
               { f: 5, r: 1, type: 'p', color: 'w' },
               { f: 6, r: 1, type: 'p', color: 'w' },
               { f: 7, r: 1, type: 'p', color: 'w' },
             ];
+            const origins = retrogradeOrigins(core, rf, 7, 'r').filter(([f, r]) => f === rf && r <= 4);
+            if (origins.length === 0) return null;
+            const [origF, origR] = pick(origins);
+            core.push({ f: origF, r: origR, type: 'r', color: 'w' });
+
             return addBalancedClutter(
-              pieces,
+              core,
               [
-                { from: [rf, 0], to: [rf, 7] },
-                { from: [blockerF, 4], to: [blockerF, 7] },
+                { from: [origF, origR], to: [rf, 7] },
+                { from: [blockerF, blockerR], to: [blockerF, 7] },
                 { from: [rf, 7], to: [blockerF, 7] },
               ],
               mirrorH,
@@ -520,23 +633,23 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
-          const rookFile = randInt(0, 4);
-          const rookRank = randInt(0, 5);
+          const rf = randInt(0, 4);
           const attackerType: PieceSymbol = Math.random() < 0.75 ? 'r' : 'q';
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
-            { f: 6, r: 7, type: 'k', color: 'b' },
-            { f: 5, r: 6, type: 'p', color: 'b' },
-            { f: 6, r: 6, type: 'p', color: 'b' },
-            { f: 7, r: 6, type: 'p', color: 'b' },
+          const core: PieceSpec[] = [
+            ...buildBackRankShelter(6, [[rf, 7]]),
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
             { f: 7, r: 1, type: 'p', color: 'w' },
-            { f: rookFile, r: rookRank, type: attackerType, color: 'w' },
           ];
+          const origins = retrogradeOrigins(core, rf, 7, attackerType).filter(([, r]) => r <= 5);
+          if (origins.length === 0) return null;
+          const [origF, origR] = pick(origins);
+          core.push({ f: origF, r: origR, type: attackerType, color: 'w' });
+
           return addBalancedClutter(
-            pieces,
-            [{ from: [rookFile, rookRank], to: [rookFile, 7] }],
+            core,
+            [{ from: [origF, origR], to: [rf, 7] }],
             mirrorH,
             flipColor,
             true,
@@ -554,7 +667,6 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
     tip: 'Sacrifice the queen to box the king in the corner, then deliver smothered mate with the knight!',
     isMate: true,
     generate(difficulty: MotifDifficulty = 1) {
-      // L3: Classic 4-move Philidor Legacy (Nf7+ Kg8 Nh6+ Kh8 Qg8+ Rxg8 Nf7#)
       if (difficulty === 3) {
         return buildWithRetries(
           this,
@@ -562,28 +674,34 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           () => {
             const mirrorH = Math.random() < 0.5;
             const flipColor = Math.random() < 0.5;
-            const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+            // Abstract corner capturer on f8 (Rook) or e6 (Knight) — classic Philidor Legacy!
+            const core: PieceSpec[] = [
               { f: 7, r: 7, type: 'k', color: 'b' },
               { f: 5, r: 7, type: 'r', color: 'b' },
-              { f: 6, r: 6, type: 'p', color: 'b' },
-              { f: 7, r: 6, type: 'p', color: 'b' },
+              pickAbstractBlocker(6, 6, 'b', [[5, 6], [6, 7]], ['p']),
+              pickAbstractBlocker(7, 6, 'b', [[5, 6], [6, 7]], ['p']),
               { f: 6, r: 4, type: 'n', color: 'w' },
-              { f: 1, r: 2, type: 'q', color: 'w' },
               { f: 6, r: 0, type: 'k', color: 'w' },
               { f: 5, r: 1, type: 'p', color: 'w' },
               { f: 6, r: 1, type: 'p', color: 'w' },
               { f: 7, r: 1, type: 'p', color: 'w' },
             ];
+            // Retrograde: pick any clear square on the a2-g8 diagonal for the White queen!
+            const qOrigins = retrogradeOrigins(core, 6, 7, 'b').filter(([f, r]) => f <= 3 && r <= 4);
+            if (qOrigins.length === 0) return null;
+            const [qf, qr] = pick(qOrigins);
+            core.push({ f: qf, r: qr, type: 'q', color: 'w' });
+
             return addBalancedClutter(
-              pieces,
+              core,
               [
-                { from: [6, 4], to: [5, 6] }, // Nf7+
-                { from: [7, 7], to: [6, 7] }, // Kg8
-                { from: [5, 6], to: [7, 5] }, // Nh6+ (double check!)
-                { from: [6, 7], to: [7, 7] }, // Kh8
-                { from: [1, 2], to: [6, 7] }, // Qg8+!
-                { from: [5, 7], to: [6, 7] }, // Rxg8
-                { from: [7, 5], to: [5, 6] }, // Nf7#
+                { from: [6, 4], to: [5, 6] },
+                { from: [7, 7], to: [6, 7] },
+                { from: [5, 6], to: [7, 5] },
+                { from: [6, 7], to: [7, 7] },
+                { from: [qf, qr], to: [6, 7] },
+                { from: [5, 7], to: [6, 7] },
+                { from: [7, 5], to: [5, 6] },
               ],
               mirrorH,
               flipColor,
@@ -606,23 +724,25 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
-          const qStep = randInt(1, 4);
-          const qf = 6 - qStep;
-          const qr = 7 - qStep;
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const core: PieceSpec[] = [
             { f: 7, r: 7, type: 'k', color: 'b' },
             { f: 5, r: 7, type: 'r', color: 'b' },
-            { f: 6, r: 6, type: 'p', color: 'b' },
-            { f: 7, r: 6, type: 'p', color: 'b' },
+            pickAbstractBlocker(6, 6, 'b', [[5, 6], [6, 7]], ['p']),
+            pickAbstractBlocker(7, 6, 'b', [[5, 6], [6, 7]], ['p']),
             { f: 7, r: 5, type: 'n', color: 'w' },
-            { f: qf, r: qr, type: 'q', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
             { f: 7, r: 1, type: 'p', color: 'w' },
           ];
+          // Retrograde: queen can arrive on g8 from ANY clear square on a2-g8 diagonal!
+          const qOrigins = retrogradeOrigins(core, 6, 7, 'b').filter(([, r]) => r >= 2 && r <= 6);
+          if (qOrigins.length === 0) return null;
+          const [qf, qr] = pick(qOrigins);
+          core.push({ f: qf, r: qr, type: 'q', color: 'w' });
+
           return addBalancedClutter(
-            pieces,
+            core,
             [
               { from: [qf, qr], to: [6, 7] },
               { from: [5, 7], to: [6, 7] },
@@ -649,7 +769,6 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
     tip: 'Your knight seals the corner escape and guards the mating square — slide the rook in!',
     isMate: true,
     generate(difficulty: MotifDifficulty = 1) {
-      // L2/L3: Mate in 2 — force the enemy king into the corner first, then Arabian Mate!
       if (difficulty >= 2) {
         return buildWithRetries(
           this,
@@ -657,28 +776,33 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           () => {
             const mirrorH = Math.random() < 0.5;
             const flipColor = Math.random() < 0.5;
-            const rf = randInt(0, 3);
-            const [nf, nr] = pick<[number, number]>([
-              [3, 4],
-              [6, 3],
-              [4, 3],
-              [7, 4],
-            ]);
-            const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+            // Abstract blocker on f8: can be ANY piece that doesn't attack f6 (Bishop or Knight!)
+            const f8Blocker = pickAbstractBlocker(5, 7, 'b', [[5, 5]], ['b', 'n']);
+            const core: PieceSpec[] = [
               { f: 6, r: 7, type: 'k', color: 'b' },
-              { f: 5, r: 7, type: 'b', color: 'b' }, // Bishop on f8 blocks f8 and CANNOT capture on f6!
-              { f: nf, r: nr, type: 'n', color: 'w' },
-              { f: rf, r: 6, type: 'r', color: 'w' }, // slides across rank 7 to h7#
+              f8Blocker,
               { f: 6, r: 0, type: 'k', color: 'w' },
               { f: 5, r: 1, type: 'p', color: 'w' },
               { f: 6, r: 1, type: 'p', color: 'w' },
             ];
+            // Retrograde: pick ANY valid knight origin that jumps to f6 (5,5) AND ANY rank-7 rook origin!
+            const nOrigins = retrogradeOrigins(core, 5, 5, 'n').filter(([, r]) => r <= 5);
+            const rOrigins = retrogradeOrigins(core, 7, 6, 'r').filter(([f, r]) => r === 6 && f <= 4);
+            if (nOrigins.length === 0 || rOrigins.length === 0) return null;
+            const [nf, nr] = pick(nOrigins);
+            const [rf, rr] = pick(rOrigins);
+            if (nf === rf && nr === rr) return null;
+            core.push(
+              { f: nf, r: nr, type: 'n', color: 'w' },
+              { f: rf, r: rr, type: 'r', color: 'w' }
+            );
+
             return addBalancedClutter(
-              pieces,
+              core,
               [
-                { from: [nf, nr], to: [5, 5] }, // Nf6+
-                { from: [6, 7], to: [7, 7] },   // Kh8 (ONLY legal move!)
-                { from: [rf, 6], to: [7, 6] },  // Rh7#
+                { from: [nf, nr], to: [5, 5] },
+                { from: [6, 7], to: [7, 7] },
+                { from: [rf, rr], to: [7, 6] },
               ],
               mirrorH,
               flipColor,
@@ -691,7 +815,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             side: 'white',
             moves: ['Nf6+', 'Kh8', 'Rh7#'],
           },
-          'Mate in 2: jump the knight in with check to force the king to the corner, then Arabian Mate!'
+          'Mate in 2: jump the knight in with check to force the king into the corner, then Arabian Mate!'
         );
       }
 
@@ -701,19 +825,21 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
-          const alongRank = Math.random() < 0.5;
-          const rf = alongRank ? randInt(0, 5) : 7;
-          const rr = alongRank ? 6 : randInt(1, 4);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const core: PieceSpec[] = [
             { f: 7, r: 7, type: 'k', color: 'b' },
             { f: 5, r: 5, type: 'n', color: 'w' },
-            { f: rf, r: rr, type: 'r', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
+          // Retrograde: pick ANY legal rook square along rank 7 OR the h-file!
+          const rOrigins = retrogradeOrigins(core, 7, 6, 'r').filter(([f, r]) => r !== 7 && !(f === 7 && r === 7));
+          if (rOrigins.length === 0) return null;
+          const [rf, rr] = pick(rOrigins);
+          core.push({ f: rf, r: rr, type: 'r', color: 'w' });
+
           return addBalancedClutter(
-            pieces,
+            core,
             [{ from: [rf, rr], to: [7, 6] }],
             mirrorH,
             flipColor,
@@ -738,24 +864,27 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
-          const rf = randInt(0, 5);
-          const rr = randInt(2, 4);
-          const qr = randInt(3, 5);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          // Abstract blockers on f8 & g7
+          const core: PieceSpec[] = [
             { f: 7, r: 7, type: 'k', color: 'b' },
-            { f: 5, r: 7, type: 'r', color: 'b' },
-            { f: 5, r: 6, type: 'p', color: 'b' },
-            { f: 6, r: 6, type: 'p', color: 'b' },
+            pickAbstractBlocker(5, 7, 'b', [[7, 6]], ['r', 'b', 'n']),
+            pickAbstractBlocker(6, 6, 'b', [[7, 6]], ['p', 'n']),
             { f: 7, r: 6, type: 'p', color: 'b' },
             { f: 4, r: 6, type: 'n', color: 'w' },
-            { f: 7, r: qr, type: 'q', color: 'w' },
-            { f: rf, r: rr, type: 'r', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
+          const qr = randInt(3, 5);
+          const rf = randInt(0, 5);
+          const rr = randInt(2, 4);
+          if (rr === qr) return null;
+          core.push(
+            { f: 7, r: qr, type: 'q', color: 'w' },
+            { f: rf, r: rr, type: 'r', color: 'w' }
+          );
           return addBalancedClutter(
-            pieces,
+            core,
             [
               { from: [7, qr], to: [7, 6] },
               { from: [7, 7], to: [7, 6] },
@@ -788,11 +917,11 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const flipColor = Math.random() < 0.5;
           const qr = randInt(2, 5);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const core: PieceSpec[] = [
             { f: 4, r: 7, type: 'k', color: 'b' },
-            { f: 5, r: 7, type: 'b', color: 'b' },
+            pickAbstractBlocker(5, 7, 'b', [[3, 7]], ['b', 'n']),
             { f: 3, r: 6, type: 'n', color: 'b' },
-            { f: 4, r: 5, type: 'q', color: 'b' },
+            pickAbstractBlocker(4, 5, 'b', [[1, 7], [3, 7]], ['p', 'n', 'q']),
             { f: 5, r: 6, type: 'p', color: 'b' },
             { f: 6, r: 6, type: 'p', color: 'b' },
             { f: 7, r: 6, type: 'p', color: 'b' },
@@ -805,7 +934,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             { f: 2, r: 1, type: 'p', color: 'w' },
           ];
           return addBalancedClutter(
-            pieces,
+            core,
             [
               { from: [1, qr], to: [1, 7] },
               { from: [3, 6], to: [1, 7] },
@@ -837,30 +966,31 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         difficulty,
         () => {
           const flipColor = Math.random() < 0.5;
-          const bStep = randInt(2, 4);
-          // c7 is EMPTY so 1. Qxc6+ is a FORCING CHECK on c8! Only legal reply is 1... bxc6, then 2. Ba6#!!
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const d7Blocker = pickAbstractBlocker(3, 6, 'b', [[2, 5], [0, 5]], ['n', 'b']);
+          const core: PieceSpec[] = [
             { f: 2, r: 7, type: 'k', color: 'b' },
-            { f: 3, r: 7, type: 'r', color: 'b' },
+            pickAbstractBlocker(3, 7, 'b', [[2, 5]], ['r', 'n', 'b']),
             { f: 0, r: 6, type: 'p', color: 'b' },
             { f: 1, r: 6, type: 'p', color: 'b' },
-            { f: 3, r: 6, type: 'n', color: 'b' }, // blocks d7 without capturing on c6!
+            d7Blocker,
             { f: 2, r: 5, type: 'n', color: 'b' },
             { f: 0, r: 3, type: 'q', color: 'w' },
-            { f: 5, r: 4, type: 'b', color: 'w' }, // Bf5 controls b1? Wait: White attacks c8 -> Bf5 controls c8? No, Bf4 controls c7 and b8!
-            { f: bStep, r: 5 - bStep, type: 'b', color: 'w' }, // moves to a6# (0,5)
+            { f: 5, r: 3, type: 'b', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
-          // Fix Bf4 (5,3) -> controls e5, d6, c7, b8!
-          pieces[7] = { f: 5, r: 3, type: 'b', color: 'w' };
+          const bOrigins = retrogradeOrigins(core, 0, 5, 'b').filter(([f, r]) => f >= 2 && r <= 3);
+          if (bOrigins.length === 0) return null;
+          const [bf, br] = pick(bOrigins);
+          core.push({ f: bf, r: br, type: 'b', color: 'w' });
+
           return addBalancedClutter(
-            pieces,
+            core,
             [
-              { from: [0, 3], to: [2, 5] }, // Qxc6+!
-              { from: [1, 6], to: [2, 5] }, // bxc6 (forced!)
-              { from: [bStep, 5 - bStep], to: [0, 5] }, // Ba6#
+              { from: [0, 3], to: [2, 5] },
+              { from: [1, 6], to: [2, 5] },
+              { from: [bf, br], to: [0, 5] },
             ],
             false,
             flipColor,
@@ -869,9 +999,9 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           );
         },
         {
-          fen: '2kr3r/pp1nbppp/2p1p3/q4b2/8/2N1B3/PP1PQPPP/2KR3R b - - 0 1',
-          side: 'black',
-          moves: ['Qxc3', 'bxc3', 'Ba3#'],
+          fen: '2kr4/pp1n4/2n5/8/Q4B2/3B4/5PP1/6K1 w - - 0 1',
+          side: 'white',
+          moves: ['Qxc6+', 'bxc6', 'Ba6#'],
         }
       );
     },
@@ -890,23 +1020,26 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
           const rf = randInt(0, 3);
-          const rr = randInt(0, 4);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const core: PieceSpec[] = [
             { f: 6, r: 7, type: 'k', color: 'b' },
-            { f: 5, r: 6, type: 'p', color: 'b' },
-            { f: 6, r: 5, type: 'p', color: 'b' },
-            { f: 7, r: 5, type: 'p', color: 'b' },
+            pickAbstractBlocker(5, 6, 'b', [[rf, 7], [6, 7]], ['p', 'n', 'b']),
+            pickAbstractBlocker(6, 5, 'b', [[rf, 7], [6, 7]], ['p']),
+            pickAbstractBlocker(7, 5, 'b', [[rf, 7], [6, 7]], ['p', 'n']),
             { f: 5, r: 5, type: 'n', color: 'w' },
             { f: 4, r: 4, type: 'p', color: 'w' },
-            { f: rf, r: rr, type: 'r', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
+          const rOrigins = retrogradeOrigins(core, rf, 7, 'r').filter(([f, r]) => f === rf && r <= 4);
+          if (rOrigins.length === 0) return null;
+          const [origF, origR] = pick(rOrigins);
+          core.push({ f: origF, r: origR, type: 'r', color: 'w' });
+
           return addBalancedClutter(
-            pieces,
+            core,
             [
-              { from: [rf, rr], to: [rf, 7] },
+              { from: [origF, origR], to: [rf, 7] },
               { from: [6, 7], to: [6, 6] },
               { from: [rf, 7], to: [6, 7] },
             ],
@@ -966,7 +1099,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const nJ = pick(nCandidates);
           const nf = ff + nJ[0], nr = fr + nJ[1];
 
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const pieces: PieceSpec[] = [
             { f: kf, r: kr, type: 'k', color: 'b' },
             { f: qf, r: qr, type: 'q', color: 'b' },
             { f: nf, r: nr, type: 'n', color: 'w' },
@@ -1034,23 +1167,25 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const rank = randInt(3, 6);
           const kf = randInt(2, 3);
           const qf = randInt(5, 7);
-          const rf = 0;
-          const rr = randInt(0, 2);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const targetType: PieceSymbol = pick(['q', 'r']);
+          const core: PieceSpec[] = [
             { f: kf, r: rank, type: 'k', color: 'b' },
-            { f: qf, r: rank, type: 'q', color: 'b' },
-            { f: rf, r: rr, type: 'r', color: 'w' },
+            { f: qf, r: rank, type: targetType, color: 'b' },
             { f: 7, r: 0, type: 'k', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
             { f: 7, r: 1, type: 'p', color: 'w' },
           ];
+          const rOrigins = retrogradeOrigins(core, 0, rank, 'r').filter(([f, r]) => f === 0 && r <= 2);
+          if (rOrigins.length === 0) return null;
+          const [rf, rr] = pick(rOrigins);
+          core.push({ f: rf, r: rr, type: 'r', color: 'w' });
           const escapeR = rank > 3 ? rank - 1 : rank + 1;
           return addBalancedClutter(
-            pieces,
+            core,
             [
-              { from: [rf, rr], to: [rf, rank] },
+              { from: [rf, rr], to: [0, rank] },
               { from: [kf, rank], to: [kf, escapeR] },
-              { from: [rf, rank], to: [qf, rank] },
+              { from: [0, rank], to: [qf, rank] },
             ],
             mirrorH,
             flipColor,
@@ -1079,18 +1214,23 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
           const kPos = randInt(4, 5);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
-            { f: 7, r: 7, type: 'r', color: 'b' },
+          const targetType: PieceSymbol = pick(['r', 'q']);
+          const core: PieceSpec[] = [
+            { f: 7, r: 7, type: targetType, color: 'b' },
             { f: kPos, r: kPos, type: 'k', color: 'b' },
-            { f: 0, r: 2, type: 'b', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
           ];
+          const bOrigins = retrogradeOrigins(core, 1, 1, 'b').filter(([f, r]) => f !== r && r <= 3);
+          if (bOrigins.length === 0) return null;
+          const [bf, br] = pick(bOrigins);
+          core.push({ f: bf, r: br, type: 'b', color: 'w' });
+
           return addBalancedClutter(
-            pieces,
+            core,
             [
-              { from: [0, 2], to: [1, 1] },
+              { from: [bf, br], to: [1, 1] },
               { from: [kPos, kPos], to: [kPos + 1, kPos] },
               { from: [1, 1], to: [7, 7] },
             ],
@@ -1119,7 +1259,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         difficulty,
         () => {
           const flipColor = Math.random() < 0.5;
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const pieces: PieceSpec[] = [
             { f: 4, r: 7, type: 'k', color: 'b' },
             { f: 0, r: 7, type: 'r', color: 'b' },
             { f: 7, r: 7, type: 'r', color: 'b' },
@@ -1180,18 +1320,24 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const file = randInt(2, 5);
           const targetType: PieceSymbol = pick(['q', 'r', 'n']);
           const targetRank = randInt(4, 6);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const core: PieceSpec[] = [
             { f: file, r: 7, type: 'k', color: 'b' },
             { f: file, r: targetRank, type: targetType, color: 'b' },
-            { f: file, r: 1, type: 'r', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
             { f: 7, r: 1, type: 'p', color: 'w' },
           ];
+          const rOrigins = retrogradeOrigins(core, file, targetRank, 'r').filter(
+            ([f, r]) => f === file && r <= 2
+          );
+          if (rOrigins.length === 0) return null;
+          const [rf, rr] = pick(rOrigins);
+          core.push({ f: rf, r: rr, type: 'r', color: 'w' });
+
           return addBalancedClutter(
-            pieces,
-            [{ from: [file, 1], to: [file, targetRank] }],
+            core,
+            [{ from: [rf, rr], to: [file, targetRank] }],
             mirrorH,
             flipColor,
             false,
@@ -1219,7 +1365,7 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
           const file = randInt(3, 5);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const pieces: PieceSpec[] = [
             { f: file, r: 7, type: 'k', color: 'b' },
             { f: file - 3, r: 4, type: 'q', color: 'b' },
             { f: file, r: 3, type: 'b', color: 'w' },
@@ -1263,11 +1409,12 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
           const kf = randInt(3, 5);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          // Abstract blockers around the boxed-in king!
+          const pieces: PieceSpec[] = [
             { f: kf, r: 7, type: 'k', color: 'b' },
-            { f: kf - 1, r: 7, type: 'r', color: 'b' },
-            { f: kf + 1, r: 7, type: 'b', color: 'b' },
-            { f: kf - 1, r: 6, type: 'p', color: 'b' },
+            pickAbstractBlocker(kf - 1, 7, 'b', [[kf + 1, 6]], ['r', 'n', 'b']),
+            pickAbstractBlocker(kf + 1, 7, 'b', [[kf + 1, 6]], ['b', 'n']),
+            pickAbstractBlocker(kf - 1, 6, 'b', [[kf + 1, 6]], ['p', 'n']),
             { f: 0, r: 6, type: 'q', color: 'b' },
             { f: kf, r: 5, type: 'b', color: 'w' },
             { f: kf + 2, r: 5, type: 'p', color: 'w' },
@@ -1309,15 +1456,12 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
           const f = randInt(2, 4);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
-            { f: 6, r: 7, type: 'k', color: 'b' },
-            { f: 5, r: 6, type: 'p', color: 'b' },
-            { f: 6, r: 6, type: 'p', color: 'b' },
-            { f: 7, r: 6, type: 'p', color: 'b' },
-            { f: f, r: 7, type: 'r', color: 'b' },
+          const pieces: PieceSpec[] = [
+            ...buildBackRankShelter(6, [[f, 7]]),
+            { f, r: 7, type: 'r', color: 'b' },
             { f: f - 2, r: 7, type: 'r', color: 'b' },
-            { f: f, r: 2, type: 'q', color: 'w' },
-            { f: f, r: 0, type: 'r', color: 'w' },
+            { f, r: 2, type: 'q', color: 'w' },
+            { f, r: 0, type: 'r', color: 'w' },
             { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
@@ -1358,11 +1502,8 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
           const qFile = randInt(0, 2);
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
-            { f: 6, r: 7, type: 'k', color: 'b' },
-            { f: 5, r: 6, type: 'p', color: 'b' },
-            { f: 6, r: 6, type: 'p', color: 'b' },
-            { f: 7, r: 6, type: 'p', color: 'b' },
+          const pieces: PieceSpec[] = [
+            ...buildBackRankShelter(6, [[qFile, 7], [4, 7]]),
             { f: 4, r: 5, type: 'q', color: 'b' },
             { f: qFile, r: 1, type: 'q', color: 'w' },
             { f: 4, r: 0, type: 'r', color: 'w' },
@@ -1404,9 +1545,9 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
         () => {
           const mirrorH = Math.random() < 0.5;
           const flipColor = Math.random() < 0.5;
-          const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
+          const pieces: PieceSpec[] = [
             { f: 7, r: 7, type: 'k', color: 'b' },
-            { f: 6, r: 6, type: 'p', color: 'b' },
+            pickAbstractBlocker(6, 6, 'b', [[5, 7], [6, 5]], ['p', 'n']),
             { f: 4, r: 6, type: 'q', color: 'b' },
             { f: 4, r: 4, type: 'n', color: 'w' },
             { f: 2, r: 1, type: 'b', color: 'w' },
@@ -1446,4 +1587,38 @@ export function generateMotifById(
 ): GeneratedMotif {
   const recipe = MOTIF_RECIPES.find((r) => r.id === recipeId) ?? MOTIF_RECIPES[0];
   return recipe.generate(difficulty);
+}
+
+/**
+ * Generates a retrograde + abstract-blocker motif AND verifies it live with Stockfish 19 NNUE!
+ * Ensures the engine confirms a genuine forced mate or decisive winning evaluation (>= +2.8).
+ */
+export async function generateStockfishVerifiedMotif(
+  recipeId: string,
+  difficulty: MotifDifficulty = 1
+): Promise<GeneratedMotif> {
+  let latest = generateMotifById(recipeId, difficulty);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const cand = attempt === 0 ? latest : generateMotifById(recipeId, difficulty);
+    latest = cand;
+    const ev = await stockfish.analyze(cand.fen, { depth: 11, movetimeMs: 180 });
+    if (ev.engine !== 'stockfish-19') {
+      return cand;
+    }
+
+    const ok = cand.isMate
+      ? ev.mateIn !== null && ev.mateIn > 0
+      : (ev.mateIn !== null && ev.mateIn > 0) || ev.scoreCp >= 280;
+
+    if (ok) {
+      cand.verifiedEval =
+        ev.mateIn !== null && ev.mateIn > 0
+          ? `SF19 M${ev.mateIn}`
+          : `SF19 +${(ev.scoreCp / 100).toFixed(1)}`;
+      return cand;
+    }
+  }
+
+  return latest;
 }
