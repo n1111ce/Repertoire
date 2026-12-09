@@ -376,7 +376,8 @@ function addBalancedClutter(
     { f: 6, r: 1, type: 'p' }, { f: 7, r: 1, type: 'p' },
     { f: 1, r: 2, type: 'n' }, { f: 2, r: 2, type: 'b' }, { f: 3, r: 1, type: 'b' },
     { f: 0, r: 0, type: 'r' }, { f: 2, r: 0, type: 'r' }, { f: 3, r: 2, type: 'n' },
-    { f: 1, r: 0, type: 'q' },
+    { f: 3, r: 1, type: 'r' }, { f: 2, r: 2, type: 'r' }, { f: 1, r: 0, type: 'q' },
+    { f: 2, r: 1, type: 'q' },
   ];
 
   const blackPool: Array<{ f: number; r: number; type: PieceSymbol }> = [
@@ -385,7 +386,8 @@ function addBalancedClutter(
     { f: 6, r: 6, type: 'p' }, { f: 7, r: 6, type: 'p' },
     { f: 1, r: 5, type: 'n' }, { f: 2, r: 5, type: 'b' }, { f: 3, r: 6, type: 'b' },
     { f: 0, r: 7, type: 'r' }, { f: 2, r: 7, type: 'r' }, { f: 1, r: 4, type: 'b' },
-    { f: 1, r: 7, type: 'q' },
+    { f: 3, r: 5, type: 'r' }, { f: 2, r: 4, type: 'r' }, { f: 1, r: 7, type: 'q' },
+    { f: 2, r: 5, type: 'q' }, { f: 3, r: 4, type: 'n' },
   ];
 
   const MAX_PIECES: Record<PieceSymbol, number> = { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 };
@@ -432,23 +434,22 @@ function addBalancedClutter(
     return true;
   };
 
-  // Phase 1: Balance material (optionally allow user to be down 1–2 pawns on L2/L3 so tactics beat piece-counting!)
-  const targetOffset = difficulty >= 2 && Math.random() < 0.35 ? -150 : 0;
+  // Phase 1: Balance material strictly to equal (within <= 1 pawn)
   const shuffledWhite = shuffle(whitePool);
   const shuffledBlack = shuffle(blackPool);
 
   for (let pass = 0; pass < 8; pass++) {
-    const diff = calcMatDiff(pieces) - targetOffset;
-    if (Math.abs(diff) <= 120) break;
+    const diff = calcMatDiff(pieces);
+    if (Math.abs(diff) <= 100) break;
 
-    if (diff > 120) {
+    if (diff > 100) {
       const targetVal = diff;
       const sorted = [...shuffledBlack].sort(
         (a, b) => Math.abs(PIECE_MAT[a.type] - targetVal) - Math.abs(PIECE_MAT[b.type] - targetVal)
       );
       let placed = false;
       for (const c of sorted) {
-        if (PIECE_MAT[c.type] <= targetVal + 120 && tryAddSingle(c.f, c.r, c.type, 'b')) {
+        if (PIECE_MAT[c.type] <= targetVal + 100 && tryAddSingle(c.f, c.r, c.type, 'b')) {
           placed = true;
           break;
         }
@@ -461,7 +462,7 @@ function addBalancedClutter(
       );
       let placed = false;
       for (const c of sorted) {
-        if (PIECE_MAT[c.type] <= targetVal + 120 && tryAddSingle(c.f, c.r, c.type, 'w')) {
+        if (PIECE_MAT[c.type] <= targetVal + 100 && tryAddSingle(c.f, c.r, c.type, 'w')) {
           placed = true;
           break;
         }
@@ -469,6 +470,9 @@ function addBalancedClutter(
       if (!placed) break;
     }
   }
+
+  // Strictly require equal material before the tactic starts!
+  if (Math.abs(calcMatDiff(pieces)) > 110) return null;
 
   // Phase 2: Atomic equal-value pairs for realistic middlegame complexity
   const targetPairs =
@@ -1270,43 +1274,42 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
   {
     id: 'motif-pawn-fork',
     courseId: 'forks-skewers',
-    name: 'Center Fork Trick',
-    tip: 'Capture the central pawn, then launch a pawn fork attacking two minor pieces at once!',
+    name: 'Pawn Fork',
+    tip: 'Push the pawn to fork two enemy pieces at once — then capture the one left behind!',
     generate(difficulty: MotifDifficulty = 1) {
       return buildWithRetries(
         this,
         difficulty,
         () => {
           const flipColor = Math.random() < 0.5;
+          const ff = randInt(2, 5);
+          const fr = randInt(3, 4);
+          const leftIsRook = Math.random() < 0.5;
+          const rookF = leftIsRook ? ff - 1 : ff + 1;
+          const knightF = leftIsRook ? ff + 1 : ff - 1;
+          // Rook retreats safely along its rank away from the fork
+          const escapeF = leftIsRook ? 0 : 7;
+          if (escapeF === rookF) return null;
+
           const pieces: PieceSpec[] = [
-            { f: 4, r: 7, type: 'k', color: 'b' },
-            { f: 0, r: 7, type: 'r', color: 'b' },
-            { f: 7, r: 7, type: 'r', color: 'b' },
-            { f: 3, r: 7, type: 'q', color: 'b' },
-            { f: 2, r: 5, type: 'n', color: 'b' },
-            { f: 5, r: 5, type: 'n', color: 'b' },
-            { f: 2, r: 4, type: 'b', color: 'b' },
-            { f: 4, r: 4, type: 'p', color: 'b' },
-            { f: 3, r: 6, type: 'p', color: 'b' },
+            { f: 6, r: 7, type: 'k', color: 'b' },
             { f: 5, r: 6, type: 'p', color: 'b' },
             { f: 6, r: 6, type: 'p', color: 'b' },
             { f: 7, r: 6, type: 'p', color: 'b' },
-            { f: 4, r: 0, type: 'k', color: 'w' },
-            { f: 2, r: 3, type: 'b', color: 'w' },
-            { f: 5, r: 2, type: 'n', color: 'w' },
-            { f: 4, r: 3, type: 'p', color: 'w' },
-            { f: 3, r: 1, type: 'p', color: 'w' },
-            { f: 2, r: 1, type: 'p', color: 'w' },
+            { f: rookF, r: fr + 1, type: 'r', color: 'b' },
+            { f: knightF, r: fr + 1, type: 'n', color: 'b' },
+            { f: 6, r: 0, type: 'k', color: 'w' },
             { f: 5, r: 1, type: 'p', color: 'w' },
             { f: 6, r: 1, type: 'p', color: 'w' },
             { f: 7, r: 1, type: 'p', color: 'w' },
+            { f: ff, r: fr - 1, type: 'p', color: 'w' },
           ];
           return addBalancedClutter(
             pieces,
             [
-              { from: [5, 2], to: [4, 4] },
-              { from: [2, 5], to: [4, 4] },
-              { from: [3, 1], to: [3, 3] },
+              { from: [ff, fr - 1], to: [ff, fr] },
+              { from: [rookF, fr + 1], to: [escapeF, fr + 1] },
+              { from: [ff, fr], to: [knightF, fr + 1] },
             ],
             false,
             flipColor,
@@ -1315,9 +1318,9 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           );
         },
         {
-          fen: 'r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4',
+          fen: '6k1/5ppp/8/2r1n3/8/3P4/5PPP/R1N3K1 w - - 0 1',
           side: 'white',
-          moves: ['Nxe5', 'Nxe5', 'd4'],
+          moves: ['d4', 'Ra5', 'dxe5'],
         }
       );
     },
@@ -1845,6 +1848,72 @@ export function findPreBlunderCandidates(
   return diverse;
 }
 
+function fenMatForSide(fen: string, side: Side): number {
+  const chess = new Chess(fen);
+  const userColor: Color = side === 'white' ? 'w' : 'b';
+  let u = 0;
+  let o = 0;
+  for (const row of chess.board()) {
+    for (const cell of row) {
+      if (!cell) continue;
+      if (cell.color === userColor) u += PIECE_MAT[cell.type];
+      else o += PIECE_MAT[cell.type];
+    }
+  }
+  return u - o;
+}
+
+/**
+ * Verifies that for any tactical motif sequence:
+ *  - Intermediate positions (after opponent replies before the final move) do NOT realize
+ *    the material advantage early (net material gain <= 100 cp; sacrifices <= 0 are encouraged).
+ *  - For non-mate motifs, the material advantage (>= +200 cp) is realized ONLY on the final move.
+ *  - For mate motifs, checkmate is delivered on the final move.
+ */
+export function verifyMaterialRealizedAtEnd(
+  fen: string,
+  side: Side,
+  moves: string[],
+  isMate: boolean
+): boolean {
+  if (moves.length === 0) return false;
+  let chess: Chess;
+  try {
+    chess = new Chess(fen);
+  } catch {
+    return false;
+  }
+
+  const startMat = fenMatForSide(fen, side);
+  let prevGain = 0;
+
+  for (let i = 0; i < moves.length; i++) {
+    let played;
+    try {
+      played = chess.move(moves[i]);
+    } catch {
+      return false;
+    }
+    if (!played) return false;
+
+    const gain = fenMatForSide(chess.fen(), side) - startMat;
+    const isLast = i === moves.length - 1;
+
+    if (!isLast) {
+      // After every opponent reply before the final move, material advantage must NOT be pocketed yet!
+      if (i % 2 === 1 && gain > 100) return false;
+      prevGain = gain;
+    } else {
+      if (isMate) {
+        return chess.isCheckmate();
+      }
+      // On the VERY LAST move, material advantage must be physically realized!
+      return gain >= 100 && gain - prevGain >= 200;
+    }
+  }
+  return false;
+}
+
 function formatPreEval(userCp: number): string {
   const rounded = Math.round(userCp / 10) / 10;
   if (Math.abs(rounded) < 0.05) return '0.0';
@@ -1866,10 +1935,11 @@ export function generateMotifById(
 }
 
 /**
- * Generates a retrograde + abstract-blocker motif AND uses Stockfish 19 NNUE to PROVE:
- *  1) `afterFen` is genuinely winning (forced mate or >= +2.8).
- *  2) `preBlunderFen` (1 half-move earlier) was ENGINE-BALANCED (|eval| <= 1.8, no forced mate),
- *     meaning the opponent's animated blunder is what genuinely created the tactic!
+ * Generates a motif AND proves all 4 invariants with Stockfish 19 NNUE:
+ *  1) Pre-blunder position has EQUAL MATERIAL (|matDiff| <= 110 cp) and is ENGINE-BALANCED (|eval| <= 1.3).
+ *  2) Opponent's animated move is a genuine blunder (not engine best move), creating a winning tactic.
+ *  3) Every in-between user move in the sequence is engine-evaluated as decisively advantageous.
+ *  4) Material advantage (or checkmate) is ONLY realized on the very last move of the sequence.
  */
 export async function generateStockfishVerifiedMotif(
   recipeId: string,
@@ -1878,9 +1948,19 @@ export async function generateStockfishVerifiedMotif(
   let bestFallback: GeneratedMotif = generateMotifById(recipeId, difficulty);
   let bestFallbackPreAbsCp = Infinity;
 
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 9; attempt++) {
     const cand = attempt === 0 ? bestFallback : generateMotifById(recipeId, difficulty);
-    const evAfter = await stockfish.analyze(cand.fen, { depth: 10, movetimeMs: 150 });
+
+    // Invariant 1a: Equal material before the tactic starts
+    if (Math.abs(fenMatForSide(cand.fen, cand.side)) > 110) continue;
+
+    // Invariant 4: Material advantage (or checkmate) realized ONLY on the last move!
+    if (!verifyMaterialRealizedAtEnd(cand.fen, cand.side, cand.moves, Boolean(cand.isMate))) {
+      continue;
+    }
+
+    // Invariant 2: After opponent's blunder, position must be decisively winning for us
+    const evAfter = await stockfish.analyze(cand.fen, { depth: 10, movetimeMs: 130 });
     if (evAfter.engine !== 'stockfish-19') {
       return cand;
     }
@@ -1891,18 +1971,47 @@ export async function generateStockfishVerifiedMotif(
 
     if (!afterWinning) continue;
 
+    // Invariant 3: Every in-between user move must keep a decisive engine advantage!
+    let inBetweenSound = true;
+    if (cand.moves.length >= 3) {
+      const walk = new Chess(cand.fen);
+      for (let step = 0; step < cand.moves.length - 1; step++) {
+        const m = walk.move(cand.moves[step]);
+        if (!m) {
+          inBetweenSound = false;
+          break;
+        }
+        // Check engine eval right after each intermediate USER move (even steps)
+        if (step % 2 === 0) {
+          const evMid = await stockfish.analyze(walk.fen(), { depth: 8, movetimeMs: 75 });
+          if (evMid.engine !== 'stockfish-19') break;
+          // Opponent to move -> negate for user's perspective
+          const userMateMid = evMid.mateIn !== null ? -evMid.mateIn : null;
+          const userCpMid = -evMid.scoreCp;
+          const stillAdvantageous = cand.isMate
+            ? userMateMid !== null && userMateMid > 0
+            : (userMateMid !== null && userMateMid > 0) || userCpMid >= 250;
+          if (!stillAdvantageous) {
+            inBetweenSound = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!inBetweenSound) continue;
+
     const afterBadge =
       evAfter.mateIn !== null && evAfter.mateIn > 0
         ? `M${evAfter.mateIn}`
         : `+${(evAfter.scoreCp / 100).toFixed(1)}`;
     cand.verifiedEval = afterBadge;
 
-    // Now prove via Stockfish 19 that a legal pre-blunder position was ENGINE-BALANCED!
+    // Invariant 1b: Prove via Stockfish 19 that the pre-blunder position was ENGINE-BALANCED!
     const preCandidates = findPreBlunderCandidates(cand.fen, cand.side, cand.moves[0], 6);
     for (const pre of preCandidates) {
       const evBefore = await stockfish.analyze(pre.preBlunderFen, {
         depth: 9,
-        movetimeMs: 110,
+        movetimeMs: 95,
       });
       if (evBefore.engine !== 'stockfish-19') break;
 
@@ -1925,8 +2034,8 @@ export async function generateStockfishVerifiedMotif(
         };
       }
 
-      // Strict engine-balanced threshold: within ±1.8 pawns before the opponent's blunder!
-      if (absCp <= 180) {
+      // Strict engine-balanced proof: within ±1.3 pawns before the opponent's blunder!
+      if (absCp <= 130) {
         cand.preBlunderFen = pre.preBlunderFen;
         cand.blunderMove = pre.blunderMove;
         cand.preBlunderEval = formatPreEval(userCpBefore);

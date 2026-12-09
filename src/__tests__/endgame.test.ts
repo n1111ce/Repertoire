@@ -3,7 +3,7 @@ import { Chess } from 'chess.js';
 import { ENDGAME_COURSES, ENDGAME_DRILLS } from '../chess/endgames';
 import { findBestEndgameMove } from '../chess/endgameAi';
 import { MOTIF_COURSES, MOTIF_DRILLS } from '../chess/motifs';
-import { MOTIF_RECIPES, generateMotifById } from '../chess/motifGenerator';
+import { MOTIF_RECIPES, generateMotifById, verifyMaterialRealizedAtEnd } from '../chess/motifGenerator';
 import { createRepertoireFromPgn } from '../chess/pgn';
 import { buildPracticeLines } from '../srs/scheduler';
 
@@ -169,6 +169,10 @@ describe('Tactical Motifs & Procedural Generator', () => {
       const moved = pre.move({ from: m.blunderMove!.from, to: m.blunderMove!.to });
       expect(moved, `${recipe.id}: blunderMove must be legal in preBlunderFen`).not.toBeNull();
       expect(pre.fen().split(' ')[0]).toBe(m.fen.split(' ')[0]);
+      expect(
+        verifyMaterialRealizedAtEnd(m.fen, m.side, m.moves, Boolean(m.isMate)),
+        `${recipe.id}: material advantage (or mate) must only be realized on the last move`
+      ).toBe(true);
       if (moved && moved.piece !== 'k') nonKingCount++;
     }
     expect(nonKingCount, 'Most pre-blunder moves should be non-king piece blunders').toBeGreaterThanOrEqual(12);
