@@ -56,7 +56,8 @@ import {
   type EndgameDrill,
   type EndgameGoal,
 } from './chess/endgames';
-import { evaluateEndgame, findBestEndgameMove } from './chess/endgameAi';
+import { evaluateEndgame } from './chess/endgameAi';
+import { materialBalance, stockfish } from './chess/stockfish';
 import {
   MOTIF_COURSES,
   type MotifCourseId,
@@ -65,6 +66,7 @@ import {
   MOTIF_RECIPES,
   generateMotifById,
   type GeneratedMotif,
+  type MotifDifficulty,
 } from './chess/motifGenerator';
 import { playSound, triggerHaptic } from './audio/sound';
 import { ICONS } from './ui/icons';
@@ -108,7 +110,7 @@ interface AppState {
   practiceFilter: PracticeFilter;
   practiceLines: PracticeLine[];
   practiceLineIndex: number;
-  practiceStepIndex: number; // index inside current line.nodeIds
+  practiceStepIndex: number;
   sessionLinesDone: number;
   currentMistakes: number;
   showingHint: boolean;
@@ -126,15 +128,19 @@ interface AppState {
   endgameHintShapes: DrawShape[];
   endgameThinking: boolean;
 
-  // Tactical Motif state (procedurally generated!)
+  // Tactical Motif state (Stockfish 19 + Procedural Infinite Examples)
   solvedMotifs: string[];
+  motifDifficulty: MotifDifficulty;
   motifDrill: GeneratedMotif;
   motifFen: string;
+  motifStartMat: number;
   motifStep: number;
   motifLastMove: [Key, Key] | undefined;
   motifStatus: 'playing' | 'won';
   motifHintShapes: DrawShape[];
   motifStreak: number;
+  motifThinking: boolean;
+  motifEvalText: string;
 
   // Learn Hub navigation
   learnTab: 'endgames' | 'motifs';
@@ -148,7 +154,7 @@ interface AppState {
   updateStatus: string;
 }
 
-const initialMotif = generateMotifById(MOTIF_RECIPES[0].id);
+const initialMotif = generateMotifById(MOTIF_RECIPES[0].id, 1);
 
 const state: AppState = {
   repertoires: [],
@@ -183,13 +189,17 @@ const state: AppState = {
   endgameThinking: false,
 
   solvedMotifs: [],
+  motifDifficulty: 1,
   motifDrill: initialMotif,
   motifFen: initialMotif.fen,
+  motifStartMat: materialBalance(initialMotif.fen, initialMotif.side),
   motifStep: 0,
   motifLastMove: undefined,
   motifStatus: 'playing',
   motifHintShapes: [],
   motifStreak: 0,
+  motifThinking: false,
+  motifEvalText: '',
 
   learnTab: 'endgames',
   selectedEndgameCourse: null,
@@ -598,44 +608,51 @@ function evaluateEndgameOutcome(chess: Chess): boolean {
 
 function triggerEndgameAiReply(): void {
   const drillId = state.endgameDrill.id;
+  const fenBefore = state.endgameFen;
   state.endgameThinking = true;
   state.locked = true;
   renderPanel();
 
-  window.setTimeout(() => {
+  void stockfish.analyze(fenBefore, { depth: 14, movetimeMs: 420 }).then((res) => {
     if (
       state.mode !== 'endgame' ||
       state.endgameDrill.id !== drillId ||
+      state.endgameFen !== fenBefore ||
       state.endgameStatus !== 'playing'
     ) {
       return;
     }
 
-    const aiMove = findBestEndgameMove(state.endgameFen, 4);
     state.endgameThinking = false;
     state.locked = false;
 
-    if (!aiMove) {
+    if (!res.bestMove) {
       renderAll();
       return;
     }
 
+    const { from, to, promotion } = parseUci(res.bestMove);
     const chess = new Chess(state.endgameFen);
-    chess.move(aiMove);
+    const played = chess.move({ from, to, promotion });
+    if (!played) {
+      renderAll();
+      return;
+    }
+
     state.endgameFen = chess.fen();
-    state.endgameLastMove = [aiMove.from as Key, aiMove.to as Key];
+    state.endgameLastMove = [from, to];
     state.endgameHintShapes = [];
 
-    const soundKind = aiMove.san.includes('+')
+    const soundKind = played.san.includes('+')
       ? 'check'
-      : aiMove.san.includes('x')
+      : played.san.includes('x')
         ? 'capture'
         : 'move';
     playSound(soundKind, state.settings.soundEnabled);
 
     evaluateEndgameOutcome(chess);
     renderAll();
-  }, 220);
+  });
 }
 
 function handleEndgameMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'): void {
@@ -683,6 +700,7 @@ function handleEndgameMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'
 
 function undoEndgameMove(): void {
   if (state.endgameHistory.length === 0) return;
+  stockfish.stop();
   const prev = state.endgameHistory.pop()!;
   state.endgameFen = prev.fen;
   state.endgameLastMove = prev.lastMove;
@@ -697,34 +715,51 @@ function undoEndgameMove(): void {
 
 function showEndgameHint(): void {
   if (state.endgameStatus !== 'playing' || state.endgameThinking) return;
-  const best = findBestEndgameMove(state.endgameFen, 4);
-  if (!best) return;
-  state.endgameHintShapes = [
-    { orig: best.from as Key, dest: best.to as Key, brush: 'green' },
-  ];
-  triggerHaptic('light', state.settings.hapticsEnabled);
-  syncBoard();
+  const fenNow = state.endgameFen;
+  state.endgameThinking = true;
+  renderPanel();
+  void stockfish.analyze(fenNow, { depth: 14, movetimeMs: 420 }).then((res) => {
+    state.endgameThinking = false;
+    if (state.mode !== 'endgame' || state.endgameFen !== fenNow || !res.bestMove) {
+      renderPanel();
+      return;
+    }
+    const { from, to } = parseUci(res.bestMove);
+    state.endgameHintShapes = [{ orig: from, dest: to, brush: 'green' }];
+    triggerHaptic('light', state.settings.hapticsEnabled);
+    renderAll();
+  });
 }
 
-/* ---------- Tactical Motif Engine (Procedural Infinite Examples) ---------- */
+/* ---------- Tactical Motif Engine (Stockfish 19 + Procedural Infinite Examples) ---------- */
+
+function formatEvalBadge(userCp: number, userMate: number | null): string {
+  if (userMate !== null && userMate > 0) return `M${userMate}`;
+  const pawns = (userCp / 100).toFixed(1);
+  return userCp >= 0 ? `+${pawns}` : pawns;
+}
 
 function startMotifRecipe(recipeId: string, resetStreak = false): void {
-  const generated = generateMotifById(recipeId);
+  stockfish.stop();
+  void stockfish.warmup();
+  const generated = generateMotifById(recipeId, state.motifDifficulty);
   state.mode = 'motif';
   state.lastLearnMode = 'motif';
   state.motifDrill = generated;
   state.motifFen = generated.fen;
+  state.motifStartMat = materialBalance(generated.fen, generated.side);
   state.motifStep = 0;
   state.motifLastMove = undefined;
   state.motifStatus = 'playing';
   state.motifHintShapes = [];
+  state.motifThinking = false;
+  state.motifEvalText = '';
   if (resetStreak) state.motifStreak = 0;
   state.locked = false;
   renderAll();
 }
 
 function nextMotifExample(): void {
-  // Generate a brand-new randomized example of the SAME motif!
   startMotifRecipe(state.motifDrill.recipeId, false);
 }
 
@@ -735,13 +770,15 @@ async function markMotifSolved(recipeId: string): Promise<void> {
   }
 }
 
-function handleMotifMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'): void {
+async function handleMotifMove(
+  from: Key,
+  to: Key,
+  promotion?: 'q' | 'r' | 'b' | 'n'
+): Promise<void> {
   if (state.locked || state.motifStatus !== 'playing') return;
 
-  const expectedSan = state.motifDrill.moves[state.motifStep];
-  if (!expectedSan) return;
-
-  const chess = new Chess(state.motifFen);
+  const prevFen = state.motifFen;
+  const chess = new Chess(prevFen);
   let played;
   try {
     played = chess.move({ from, to, promotion });
@@ -754,23 +791,106 @@ function handleMotifMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'):
     return;
   }
 
-  // Accept exact expected move OR any immediate checkmate when the motif is a mate!
-  const isCorrect =
-    played.san === expectedSan ||
-    (state.motifDrill.isMate && chess.isCheckmate());
+  const newFen = chess.fen();
+  const expectedSan = state.motifDrill.moves[state.motifStep];
+  const exactMatch = Boolean(expectedSan && played.san === expectedSan);
 
-  if (!isCorrect) {
-    playSound('wrong', state.settings.soundEnabled);
-    triggerHaptic('error', state.settings.hapticsEnabled);
-    flashFeedback('wrong', 'Try again');
-    syncBoard();
+  // Instant win on checkmate!
+  if (chess.isCheckmate()) {
+    state.motifFen = newFen;
+    state.motifLastMove = [from, to];
+    state.motifStep++;
+    state.motifHintShapes = [];
+    state.motifStatus = 'won';
+    state.motifStreak++;
+    state.motifEvalText = 'Mate';
+    playSound('check', state.settings.soundEnabled);
+    triggerHaptic('success', state.settings.hapticsEnabled);
+    flashFeedback('correct', 'Checkmate!');
+    void markMotifSolved(state.motifDrill.recipeId);
+    renderAll();
     return;
   }
 
-  state.motifFen = chess.fen();
+  // Case 1: Exact match along the motif's core forcing line
+  if (exactMatch) {
+    state.motifFen = newFen;
+    state.motifLastMove = [from, to];
+    state.motifStep++;
+    state.motifHintShapes = [];
+
+    const soundKind = played.san.includes('+')
+      ? 'check'
+      : played.san.includes('x')
+        ? 'capture'
+        : 'move';
+    playSound(soundKind, state.settings.soundEnabled);
+
+    if (state.motifStep >= state.motifDrill.moves.length) {
+      const gained = materialBalance(newFen, state.motifDrill.side) - state.motifStartMat;
+      state.motifStatus = 'won';
+      state.motifStreak++;
+      state.motifEvalText = gained >= 100 ? `+${(gained / 100).toFixed(1)}` : 'Solved';
+      triggerHaptic('success', state.settings.hapticsEnabled);
+      flashFeedback('correct', gained >= 100 ? `+${(gained / 100).toFixed(0)} won!` : 'Solved!');
+      void markMotifSolved(state.motifDrill.recipeId);
+      renderAll();
+      return;
+    }
+
+    // Play the opponent's forced reply along the motif line
+    state.locked = true;
+    renderAll();
+
+    const expectedFenBefore = state.motifFen;
+    const replySan = state.motifDrill.moves[state.motifStep];
+    window.setTimeout(() => {
+      if (state.mode !== 'motif' || state.motifFen !== expectedFenBefore) return;
+      const c2 = new Chess(state.motifFen);
+      const reply = c2.move(replySan);
+      if (reply) {
+        state.motifFen = c2.fen();
+        state.motifLastMove = [reply.from as Key, reply.to as Key];
+        state.motifStep++;
+        playSound(reply.san.includes('x') ? 'capture' : 'move', state.settings.soundEnabled);
+      }
+      state.locked = false;
+      renderAll();
+    }, 240);
+    return;
+  }
+
+  // Case 2: Alternate move -> Ask Stockfish 19 whether this move still wins decisively!
+  state.locked = true;
+  state.motifThinking = true;
+  renderPanel();
+
+  const evalRes = await stockfish.analyze(newFen, { depth: 12, movetimeMs: 320 });
+  if (state.mode !== 'motif' || state.motifFen !== prevFen) return;
+
+  state.motifThinking = false;
+  // Eval returned by Stockfish is from opponent's turn -> negate for user's perspective
+  const userCp = -evalRes.scoreCp;
+  const userMate = evalRes.mateIn !== null ? -evalRes.mateIn : null;
+  const keepsWin =
+    (userMate !== null && userMate > 0) ||
+    (!state.motifDrill.isMate && userCp >= 300);
+
+  if (!keepsWin) {
+    state.locked = false;
+    playSound('wrong', state.settings.soundEnabled);
+    triggerHaptic('error', state.settings.hapticsEnabled);
+    flashFeedback('wrong', 'Missed tactic');
+    renderAll();
+    return;
+  }
+
+  // Stockfish confirmed the user's move keeps a decisive winning advantage!
+  state.motifFen = newFen;
   state.motifLastMove = [from, to];
   state.motifStep++;
   state.motifHintShapes = [];
+  state.motifEvalText = formatEvalBadge(userCp, userMate);
 
   const soundKind = played.san.includes('+')
     ? 'check'
@@ -779,49 +899,71 @@ function handleMotifMove(from: Key, to: Key, promotion?: 'q' | 'r' | 'b' | 'n'):
       : 'move';
   playSound(soundKind, state.settings.soundEnabled);
 
-  if (state.motifStep >= state.motifDrill.moves.length || chess.isCheckmate()) {
+  // Check if material advantage has now been physically converted (for non-mate tactics)
+  const netMatGain = materialBalance(newFen, state.motifDrill.side) - state.motifStartMat;
+  if (!state.motifDrill.isMate && netMatGain >= 250 && userCp >= 280) {
+    state.locked = false;
     state.motifStatus = 'won';
     state.motifStreak++;
     triggerHaptic('success', state.settings.hapticsEnabled);
-    flashFeedback('correct', chess.isCheckmate() ? 'Checkmate!' : 'Solved!');
+    flashFeedback('correct', `+${(netMatGain / 100).toFixed(0)} won!`);
     void markMotifSolved(state.motifDrill.recipeId);
     renderAll();
     return;
   }
 
-  // Opponent's forced reply
-  state.locked = true;
-  renderAll();
-
-  const expectedFenBefore = state.motifFen;
-  const replySan = state.motifDrill.moves[state.motifStep];
-  window.setTimeout(() => {
-    if (state.mode !== 'motif' || state.motifFen !== expectedFenBefore) return;
-    const c2 = new Chess(state.motifFen);
-    const reply = c2.move(replySan);
+  // Otherwise Stockfish 19 plays its best defensive reply so the user must prove the conversion!
+  if (evalRes.bestMove) {
+    const { from: rf, to: rt, promotion: rp } = parseUci(evalRes.bestMove);
+    const c2 = new Chess(newFen);
+    const reply = c2.move({ from: rf, to: rt, promotion: rp });
     if (reply) {
       state.motifFen = c2.fen();
-      state.motifLastMove = [reply.from as Key, reply.to as Key];
-      state.motifStep++;
+      state.motifLastMove = [rf, rt];
       playSound(reply.san.includes('x') ? 'capture' : 'move', state.settings.soundEnabled);
     }
-    state.locked = false;
-    renderAll();
-  }, 260);
+  }
+
+  state.locked = false;
+  renderAll();
 }
 
 function showMotifHint(): void {
-  if (state.motifStatus !== 'playing' || state.locked) return;
+  if (state.motifStatus !== 'playing' || state.locked || state.motifThinking) return;
+
+  // Prefer the motif's planned move if we are still on the recipe line; otherwise ask Stockfish 19
   const expectedSan = state.motifDrill.moves[state.motifStep];
-  if (!expectedSan) return;
-  const chess = new Chess(state.motifFen);
-  const move = chess.move(expectedSan);
-  if (!move) return;
-  state.motifHintShapes = [
-    { orig: move.from as Key, dest: move.to as Key, brush: 'green' },
-  ];
-  triggerHaptic('light', state.settings.hapticsEnabled);
-  syncBoard();
+  if (expectedSan) {
+    const chess = new Chess(state.motifFen);
+    try {
+      const move = chess.move(expectedSan);
+      if (move) {
+        state.motifHintShapes = [
+          { orig: move.from as Key, dest: move.to as Key, brush: 'green' },
+        ];
+        triggerHaptic('light', state.settings.hapticsEnabled);
+        syncBoard();
+        return;
+      }
+    } catch {
+      // Off recipe line -> fall through to Stockfish 19
+    }
+  }
+
+  const fenNow = state.motifFen;
+  state.motifThinking = true;
+  renderPanel();
+  void stockfish.analyze(fenNow, { depth: 12, movetimeMs: 320 }).then((res) => {
+    state.motifThinking = false;
+    if (state.mode !== 'motif' || state.motifFen !== fenNow || !res.bestMove) {
+      renderPanel();
+      return;
+    }
+    const { from, to } = parseUci(res.bestMove);
+    state.motifHintShapes = [{ orig: from, dest: to, brush: 'green' }];
+    triggerHaptic('light', state.settings.hapticsEnabled);
+    renderAll();
+  });
 }
 
 /* ---------- Chessground Sync ---------- */
@@ -1345,8 +1487,13 @@ function renderPanel(): void {
     panel.innerHTML = `
       <div class="practice-panel">
         <div class="practice-meta">
+          <div class="filter-pills">
+            <button class="filter-pill ${state.motifDifficulty === 1 ? 'active' : ''}" data-diff="1">L1</button>
+            <button class="filter-pill ${state.motifDifficulty === 2 ? 'active' : ''}" data-diff="2">L2</button>
+            <button class="filter-pill ${state.motifDifficulty === 3 ? 'active' : ''}" data-diff="3">L3</button>
+          </div>
           <div class="stat-chips">
-            <span class="stat-chip accent">${drill.isMate ? 'Mate' : 'Tactic'}</span>
+            <span class="stat-chip accent">${state.motifEvalText || (drill.isMate ? 'Mate' : 'Tactic')}</span>
             <span class="stat-chip">${doneUserMoves}/${totalUserMoves}</span>
             ${state.motifStreak > 0 ? `<span class="stat-chip">×${state.motifStreak}</span>` : ''}
           </div>
@@ -1361,11 +1508,11 @@ function renderPanel(): void {
 
     lowerStrip.innerHTML =
       state.motifStatus === 'playing'
-        ? `<span class="turn-hint"><span class="side-dot ${drill.side}"></span>${drill.side === 'white' ? 'White' : 'Black'} to move</span>`
-        : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Pattern solved!'}</span>`;
+        ? `<span class="turn-hint"><span class="side-dot ${drill.side}"></span>${state.motifThinking ? 'Stockfish 19 evaluating…' : `${drill.side === 'white' ? 'White' : 'Black'} to move`}</span>`
+        : `<span class="turn-hint">${drill.isMate ? 'Checkmate!' : 'Advantage converted!'}</span>`;
 
     actionBar.innerHTML = `
-      <button class="icon-btn" id="btn-mt-hint" title="Hint" ${state.motifStatus !== 'playing' || state.locked ? 'disabled' : ''}>
+      <button class="icon-btn" id="btn-mt-hint" title="Stockfish Hint" ${state.motifStatus !== 'playing' || state.locked || state.motifThinking ? 'disabled' : ''}>
         <span class="ico">${ICONS.hint}</span>
       </button>
       <button class="icon-btn" id="btn-mt-new" title="New Example">
@@ -1375,6 +1522,15 @@ function renderPanel(): void {
         <span class="ico">${ICONS.menu}</span>
       </button>
     `;
+
+    panel.querySelectorAll<HTMLButtonElement>('[data-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = Number(btn.dataset.diff) as MotifDifficulty;
+        if (state.motifDifficulty === d) return;
+        state.motifDifficulty = d;
+        startMotifRecipe(drill.recipeId, false);
+      });
+    });
 
     document.getElementById('btn-sub-endgames')?.addEventListener('click', () => {
       startEndgameDrill(state.endgameDrill);

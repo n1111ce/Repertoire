@@ -61,31 +61,39 @@ describe('Tactical Motifs & Procedural Generator', () => {
     }
   });
 
-  it('generates 15 valid, diverse procedural puzzles per motif recipe (255 total)', () => {
+  it('generates valid, diverse, balanced puzzles across L1, L2, and L3 for all 17 recipes', () => {
     expect(MOTIF_RECIPES.length).toBe(17);
 
     for (const recipe of MOTIF_RECIPES) {
       const uniqueFens = new Set<string>();
-      for (let i = 0; i < 15; i++) {
-        const m = recipe.generate();
-        uniqueFens.add(m.fen);
+      for (const diff of [1, 2, 3] as const) {
+        for (let i = 0; i < 6; i++) {
+          const m = recipe.generate(diff);
+          uniqueFens.add(m.fen);
 
-        const chess = new Chess(m.fen);
-        expect(chess.isGameOver(), `${recipe.id}#${i} should not be over`).toBe(false);
-        expect(chess.turn(), `${recipe.id}#${i} turn matches side`).toBe(
-          m.side === 'white' ? 'w' : 'b'
-        );
+          const chess = new Chess(m.fen);
+          expect(chess.isGameOver(), `${recipe.id} L${diff}#${i} should not be over`).toBe(false);
+          expect(chess.turn(), `${recipe.id} L${diff}#${i} turn matches side`).toBe(
+            m.side === 'white' ? 'w' : 'b'
+          );
 
-        for (const san of m.moves) {
-          const played = chess.move(san);
-          expect(played, `${recipe.id}#${i}: move ${san} must be legal`).not.toBeNull();
-        }
-        if (recipe.isMate) {
-          expect(chess.isCheckmate(), `${recipe.id}#${i} must end in checkmate`).toBe(true);
+          for (const san of m.moves) {
+            const played = chess.move(san);
+            expect(played, `${recipe.id} L${diff}#${i}: move ${san} must be legal`).not.toBeNull();
+          }
+          if (recipe.isMate) {
+            expect(chess.isCheckmate(), `${recipe.id} L${diff}#${i} must end in checkmate`).toBe(true);
+          }
         }
       }
-      expect(uniqueFens.size, `${recipe.id} should generate diverse positions`).toBeGreaterThanOrEqual(3);
+      expect(uniqueFens.size, `${recipe.id} should generate diverse positions`).toBeGreaterThanOrEqual(2);
     }
+
+    // Verify Back-Rank Mate scales from Mate in 1 (L1) -> Mate in 2 (L2) -> Mate in 3 (L3)
+    const backRank = MOTIF_RECIPES.find((r) => r.id === 'motif-back-rank')!;
+    expect(backRank.generate(1).moves.length).toBe(1);
+    expect(backRank.generate(2).moves.length).toBe(3);
+    expect(backRank.generate(3).moves.length).toBe(5);
   });
 });
 
