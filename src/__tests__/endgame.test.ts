@@ -176,6 +176,14 @@ describe('Tactical Motifs & Procedural Generator', () => {
       if (moved && moved.piece !== 'k') nonKingCount++;
     }
     expect(nonKingCount, 'Most pre-blunder moves should be non-king piece blunders').toBeGreaterThanOrEqual(12);
+
+    // Verify Universal Retrograde Prelude Engine scales tactical motifs cleanly across L1 -> L2 -> L3
+    const rf1 = generateMotifById('motif-royal-fork', 1);
+    const rf2 = generateMotifById('motif-royal-fork', 2);
+    const rf3 = generateMotifById('motif-royal-fork', 3);
+    expect(Math.ceil(rf1.moves.length / 2)).toBe(2);
+    expect(Math.ceil(rf2.moves.length / 2)).toBeGreaterThanOrEqual(3);
+    expect(Math.ceil(rf3.moves.length / 2)).toBeGreaterThanOrEqual(3);
   });
 });
 

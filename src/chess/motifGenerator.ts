@@ -289,16 +289,245 @@ function canForceMateIn(chess: Chess, maxPlies: number): boolean {
  * Adds realistic, material-balanced (or slight dynamic sacrifice!) middlegame pieces & pawns,
  * strictly verifying EVERY legal opponent defense so no hidden capture or escape refutes the motif.
  */
+type UciStep = { from: [number, number]; to: [number, number]; promo?: PieceSymbol };
+
+const STD_MAX_PIECES: Record<PieceSymbol, number> = { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 };
+
+function countPiece(list: PieceSpec[], type: PieceSymbol, color: Color): number {
+  let c = 0;
+  for (const p of list) {
+    if (p.color === color && p.type === type) c++;
+  }
+  return c;
+}
+
+/**
+ * Universal Retrograde Prelude Engine (1 step):
+ * Prepends 1 forcing prelude (2 plies: User Check/Decoy -> Opponent Forced Reply)
+ * BEFORE any core motif, preserving full geometric creativity across all 17 motifs:
+ *   - Mechanism A (Decoy / Attraction Sacrifice): walk enemy King back 1 square,
+ *     sacrifice R/B(/Q) with check onto the motif square so KxSac restores the exact motif!
+ *   - Mechanism B (King-Drive Check): walk enemy King back 1 square, add a checking piece
+ *     (R/B/N/Q) that drives the enemy King onto the motif square with tempo!
+ */
+function tryPrependOnePrelude(
+  pieces: PieceSpec[],
+  uciMoves: UciStep[],
+  mirrorH: boolean,
+  flipColor: boolean,
+  isMate: boolean
+): { pieces: PieceSpec[]; moves: UciStep[] } | null {
+  const oppKIdx = pieces.findIndex((p) => p.type === 'k' && p.color === 'b');
+  const userK = pieces.find((p) => p.type === 'k' && p.color === 'w');
+  if (oppKIdx === -1 || !userK) return null;
+
+  const oppK = pieces[oppKIdx];
+  const kf = oppK.f;
+  const kr = oppK.r;
+  const occ = new Set(pieces.map((p) => `${p.f},${p.r}`));
+  const reserved = new Set<string>(pieces.map((p) => `${p.f},${p.r}`));
+  for (const m of uciMoves) {
+    reserved.add(`${m.from[0]},${m.from[1]}`);
+    reserved.add(`${m.to[0]},${m.to[1]}`);
+  }
+
+  // Candidate adjacent squares from which the enemy King could be forced onto (kf, kr)
+  const adjSquares: Array<[number, number]> = [];
+  for (let df = -1; df <= 1; df++) {
+    for (let dr = -1; dr <= 1; dr++) {
+      if (df === 0 && dr === 0) continue;
+      const pf = kf + df;
+      const pr = kr + dr;
+      if (!inBounds(pf, pr) || reserved.has(`${pf},${pr}`)) continue;
+      if (Math.max(Math.abs(pf - userK.f), Math.abs(pr - userK.r)) <= 1) continue;
+      adjSquares.push([pf, pr]);
+    }
+  }
+  if (adjSquares.length === 0) return null;
+
+  const quickCheck = (
+    candPieces: PieceSpec[],
+    candMoves: UciStep[],
+    isDecoyCapture: boolean
+  ): boolean => {
+    const { fen, side, mapSq } = transformBoard(candPieces, mirrorH, flipColor);
+    let chess: Chess;
+    try {
+      chess = new Chess(fen);
+    } catch {
+      return false;
+    }
+    if (chess.isGameOver()) return false;
+    const bk = candPieces.find((p) => p.type === 'k' && p.color === 'b');
+    if (bk && chess.isAttacked(mapSq(bk.f, bk.r), chess.turn())) return false;
+    if (chess.inCheck()) return false;
+    if (isMate && canForceMateIn(chess, 1)) return false;
+
+    const sanMoves: string[] = [];
+    for (let idx = 0; idx < candMoves.length; idx++) {
+      const step = candMoves[idx];
+      const from = mapSq(step.from[0], step.from[1]);
+      const to = mapSq(step.to[0], step.to[1]);
+
+      if (idx === 1) {
+        // After our prelude move, it MUST be check!
+        if (!chess.inCheck()) return false;
+        const oppReplies = chess.moves({ verbose: true });
+        if (oppReplies.length === 0) return false;
+        if (!isDecoyCapture) {
+          // For King-Drive Check, opponent must not be able to capture the checking piece!
+          const chkTo = mapSq(candMoves[0].to[0], candMoves[0].to[1]);
+          if (oppReplies.some((r) => r.to === chkTo)) return false;
+        }
+        if (isMate) {
+          const remainingPlies = candMoves.length - idx - 1;
+          if (oppReplies.length > 5) return false;
+          for (const om of oppReplies) {
+            chess.move(om);
+            const stillMated = canForceMateIn(chess, remainingPlies);
+            chess.undo();
+            if (!stillMated) return false;
+          }
+        }
+      }
+
+      let played;
+      try {
+        played = chess.move({ from, to, promotion: step.promo });
+      } catch {
+        return false;
+      }
+      if (!played) return false;
+      sanMoves.push(played.san);
+    }
+
+    if (isMate && !chess.isCheckmate()) return false;
+    return verifyMaterialRealizedAtEnd(fen, side, sanMoves, isMate);
+  };
+
+  const withoutOppK = pieces.filter((_, idx) => idx !== oppKIdx);
+  const mechanisms = shuffle(['decoy', 'drive'] as const);
+  let tries = 0;
+
+  for (const mech of mechanisms) {
+    for (const [kpf, kpr] of shuffle(adjSquares)) {
+      if (++tries > 18) return null;
+      const movedKPieces = [...withoutOppK, { f: kpf, r: kpr, type: 'k' as PieceSymbol, color: 'b' as Color }];
+
+      if (mech === 'decoy') {
+        const isOrth = kpf === kf || kpr === kr;
+        const isDiag = Math.abs(kpf - kf) === Math.abs(kpr - kr);
+        const sacPool: PieceSymbol[] = isMate ? ['r', 'b', 'q'] : ['b', 'r'];
+        for (const sacType of shuffle(sacPool)) {
+          if (countPiece(pieces, sacType, 'w') >= STD_MAX_PIECES[sacType]) continue;
+          if (sacType === 'r' && !isOrth) continue;
+          if (sacType === 'b' && !isDiag) continue;
+
+          const origins = shuffle(retrogradeOrigins(movedKPieces, kf, kr, sacType)).filter(
+            ([sf, sr]) =>
+              !reserved.has(`${sf},${sr}`) &&
+              !attacksSquare(sf, sr, sacType, 'w', kpf, kpr)
+          );
+          for (const [sf, sr] of origins.slice(0, 4)) {
+            const candPieces = [...movedKPieces, { f: sf, r: sr, type: sacType, color: 'w' as Color }];
+            const candMoves: UciStep[] = [
+              { from: [sf, sr], to: [kf, kr] },
+              { from: [kpf, kpr], to: [kf, kr] },
+              ...uciMoves,
+            ];
+            if (quickCheck(candPieces, candMoves, true)) {
+              return { pieces: candPieces, moves: candMoves };
+            }
+          }
+        }
+      } else {
+        // Mechanism B: King-Drive Check (zero sacrifice, pure tempo check)
+        const chkPool: PieceSymbol[] = ['b', 'r', 'n', 'q'];
+        for (const chkType of shuffle(chkPool)) {
+          if (countPiece(pieces, chkType, 'w') >= STD_MAX_PIECES[chkType]) continue;
+          // Find landing squares that check (kpf, kpr) but do NOT check (kf, kr)
+          const landingSquares = shuffle(retrogradeOrigins(movedKPieces, kpf, kpr, chkType)).filter(
+            ([ctf, ctr]) =>
+              !reserved.has(`${ctf},${ctr}`) &&
+              !occ.has(`${ctf},${ctr}`) &&
+              !attacksSquare(ctf, ctr, chkType, 'w', kf, kr)
+          );
+          for (const [ctf, ctr] of landingSquares.slice(0, 4)) {
+            const withLanding = [...movedKPieces, { f: ctf, r: ctr, type: chkType, color: 'w' as Color }];
+            const origins = shuffle(retrogradeOrigins(withLanding, ctf, ctr, chkType)).filter(
+              ([cff, cfr]) =>
+                !reserved.has(`${cff},${cfr}`) &&
+                !attacksSquare(cff, cfr, chkType, 'w', kpf, kpr)
+            );
+            for (const [cff, cfr] of origins.slice(0, 3)) {
+              const candPieces = [...movedKPieces, { f: cff, r: cfr, type: chkType, color: 'w' as Color }];
+              const candMoves: UciStep[] = [
+                { from: [cff, cfr], to: [ctf, ctr] },
+                { from: [kpf, kpr], to: [kf, kr] },
+                ...uciMoves,
+              ];
+              if (quickCheck(candPieces, candMoves, false)) {
+                return { pieces: candPieces, moves: candMoves };
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function extendWithForcingPreludes(
+  basePieces: PieceSpec[],
+  uciMoves: UciStep[],
+  mirrorH: boolean,
+  flipColor: boolean,
+  isMate: boolean,
+  difficulty: MotifDifficulty
+): { pieces: PieceSpec[]; moves: UciStep[] } {
+  if (difficulty === 1) return { pieces: basePieces, moves: uciMoves };
+
+  const targetUserMoves = difficulty === 2 ? (isMate ? 2 : 3) : isMate ? 3 : 4;
+  let curPieces = basePieces;
+  let curMoves = uciMoves;
+
+  while (Math.ceil(curMoves.length / 2) < targetUserMoves) {
+    const ext = tryPrependOnePrelude(curPieces, curMoves, mirrorH, flipColor, isMate);
+    if (!ext) break;
+    curPieces = ext.pieces;
+    curMoves = ext.moves;
+  }
+
+  return { pieces: curPieces, moves: curMoves };
+}
+
+/**
+ * Adds material-balanced, realistic middlegame pieces around the core motif while
+ * strictly verifying EVERY legal opponent defense so no hidden capture or escape refutes the motif.
+ */
 function addBalancedClutter(
   basePieces: PieceSpec[],
-  uciMoves: Array<{ from: [number, number]; to: [number, number]; promo?: PieceSymbol }>,
+  uciMoves: UciStep[],
   mirrorH: boolean,
   flipColor: boolean,
   isMate: boolean,
   difficulty: MotifDifficulty
 ): { fen: string; side: Side; sanMoves: string[] } | null {
-  const occupied = new Set(basePieces.map((p) => `${p.f},${p.r}`));
-  const pieces = [...basePieces];
+  const extended = extendWithForcingPreludes(
+    basePieces,
+    uciMoves,
+    mirrorH,
+    flipColor,
+    isMate,
+    difficulty
+  );
+  const workingBase = extended.pieces;
+  const workingMoves = extended.moves;
+
+  const occupied = new Set(workingBase.map((p) => `${p.f},${p.r}`));
+  const pieces = [...workingBase];
 
   const validate = (
     list: PieceSpec[]
@@ -317,20 +546,20 @@ function addBalancedClutter(
     if (oppK && chess.isAttacked(mapSq(oppK.f, oppK.r), chess.turn())) return null;
 
     // For mate-in-2+: reject accidental trivial mate-in-1 shortcuts
-    if (isMate && uciMoves.length >= 3) {
+    if (isMate && workingMoves.length >= 3) {
       if (canForceMateIn(chess, 1)) return null;
     }
 
     const sanMoves: string[] = [];
-    for (let idx = 0; idx < uciMoves.length; idx++) {
-      const step = uciMoves[idx];
+    for (let idx = 0; idx < workingMoves.length; idx++) {
+      const step = workingMoves[idx];
       const from = mapSq(step.from[0], step.from[1]);
       const to = mapSq(step.to[0], step.to[1]);
 
       if (idx % 2 === 1) {
         const oppMoves = chess.moves({ verbose: true });
         if (isMate) {
-          const remainingPlies = uciMoves.length - idx - 1;
+          const remainingPlies = workingMoves.length - idx - 1;
           if (oppMoves.length > 6) return null;
           for (const om of oppMoves) {
             chess.move(om);
@@ -339,7 +568,7 @@ function addBalancedClutter(
             if (!stillMated) return null;
           }
         } else {
-          const prevTo = mapSq(uciMoves[idx - 1].to[0], uciMoves[idx - 1].to[1]);
+          const prevTo = mapSq(workingMoves[idx - 1].to[0], workingMoves[idx - 1].to[1]);
           const plannedIsCaptureOnPrev = to === prevTo;
           if (!plannedIsCaptureOnPrev) {
             if (oppMoves.some((om) => om.to === prevTo)) return null;
@@ -358,6 +587,7 @@ function addBalancedClutter(
     }
 
     if (isMate && !chess.isCheckmate()) return null;
+    if (!verifyMaterialRealizedAtEnd(fen, side, sanMoves, isMate)) return null;
     return { fen, side, sanMoves };
   };
 
@@ -366,7 +596,7 @@ function addBalancedClutter(
 
   const isReserved = (f: number, r: number) =>
     occupied.has(`${f},${r}`) ||
-    uciMoves.some(
+    workingMoves.some(
       (m) => (m.from[0] === f && m.from[1] === r) || (m.to[0] === f && m.to[1] === r)
     );
 
@@ -1900,8 +2130,9 @@ export function verifyMaterialRealizedAtEnd(
     const isLast = i === moves.length - 1;
 
     if (!isLast) {
-      // After every opponent reply before the final move, material advantage must NOT be pocketed yet!
-      if (i % 2 === 1 && gain > 100) return false;
+      // For mate motifs, checkmate must not happen early; for tactical motifs, material must not be pocketed early!
+      if (isMate && chess.isCheckmate()) return false;
+      if (!isMate && i % 2 === 1 && gain > 100) return false;
       prevGain = gain;
     } else {
       if (isMate) {
