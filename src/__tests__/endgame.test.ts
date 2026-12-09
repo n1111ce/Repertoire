@@ -93,7 +93,13 @@ describe('Tactical Motifs & Procedural Generator', () => {
     const backRank = MOTIF_RECIPES.find((r) => r.id === 'motif-back-rank')!;
     expect(backRank.generate(1).moves.length).toBe(1);
     expect(backRank.generate(2).moves.length).toBe(3);
-    expect(backRank.generate(3).moves.length).toBe(5);
+    const l3Fens = new Set<string>();
+    for (let i = 0; i < 8; i++) {
+      const m = backRank.generate(3);
+      expect(m.moves.length).toBe(5);
+      l3Fens.add(m.fen);
+    }
+    expect(l3Fens.size, 'Back-Rank L3 must generate diverse boards, not fallback').toBeGreaterThanOrEqual(4);
 
     // Strictly verify Back-Rank L2: NO opponent piece can capture the checking rook & material is balanced!
     const VAL: Record<string, number> = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };

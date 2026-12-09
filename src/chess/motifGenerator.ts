@@ -426,16 +426,22 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
           () => {
             const mirrorH = Math.random() < 0.5;
             const flipColor = Math.random() < 0.5;
+            const rf = randInt(0, 1); // a-file or b-file
+            const rr = randInt(0, 3);
+            const b1File = 2; // c-file blocker (blocks on c8)
+            const b1Rank = randInt(3, 5);
+            const b2File = randInt(3, 4); // d-file or e-file blocker (blocks on d8/e8)
+            const b2Rank = randInt(3, 5);
+            const b1Type: PieceSymbol = pick(['r', 'q']);
+            const b2Type: PieceSymbol = b1Type === 'q' ? 'r' : pick(['r', 'q']);
             const pieces: Array<{ f: number; r: number; type: PieceSymbol; color: Color }> = [
               { f: 6, r: 7, type: 'k', color: 'b' },
               { f: 5, r: 6, type: 'p', color: 'b' },
               { f: 6, r: 6, type: 'p', color: 'b' },
               { f: 7, r: 6, type: 'p', color: 'b' },
-              { f: 3, r: 7, type: 'r', color: 'b' },
-              { f: 1, r: 7, type: 'r', color: 'b' },
-              { f: 4, r: 5, type: 'q', color: 'b' }, // blocks on e8 on move 2!
-              { f: 3, r: 2, type: 'q', color: 'w' },
-              { f: 3, r: 0, type: 'r', color: 'w' },
+              { f: b1File, r: b1Rank, type: b1Type, color: 'b' }, // forced block #1
+              { f: b2File, r: b2Rank, type: b2Type, color: 'b' }, // forced block #2
+              { f: rf, r: rr, type: 'r', color: 'w' },
               { f: 6, r: 0, type: 'k', color: 'w' },
               { f: 5, r: 1, type: 'p', color: 'w' },
               { f: 6, r: 1, type: 'p', color: 'w' },
@@ -444,11 +450,11 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             return addBalancedClutter(
               pieces,
               [
-                { from: [3, 2], to: [3, 7] },
-                { from: [1, 7], to: [3, 7] },
-                { from: [3, 0], to: [3, 7] },
-                { from: [4, 5], to: [4, 7] },
-                { from: [3, 7], to: [4, 7] },
+                { from: [rf, rr], to: [rf, 7] },         // 1. Ra8+ / Rb8+
+                { from: [b1File, b1Rank], to: [b1File, 7] }, // 1... Rc8 / Qc8
+                { from: [rf, 7], to: [b1File, 7] },      // 2. Rxc8+
+                { from: [b2File, b2Rank], to: [b2File, 7] }, // 2... Rd8 / Qe8
+                { from: [b1File, 7], to: [b2File, 7] },  // 3. Rxd8# / Rxe8#
               ],
               mirrorH,
               flipColor,
@@ -457,11 +463,11 @@ export const MOTIF_RECIPES: MotifRecipe[] = [
             );
           },
           {
-            fen: '1r1r2k1/5ppp/4q3/8/8/3Q4/5PPP/3R2K1 w - - 0 1',
+            fen: '6k1/5ppp/4q3/2r5/8/8/5PPP/R5K1 w - - 0 1',
             side: 'white',
-            moves: ['Qxd8+', 'Rxd8', 'Rxd8+', 'Qe8', 'Rxe8#'],
+            moves: ['Ra8+', 'Rc8', 'Rxc8+', 'Qe8', 'Rxe8#'],
           },
-          'Mate in 3: deflect the back-rank rook and smash through the forced queen block!'
+          'Mate in 3: strike the back rank and smash through both forced blocks!'
         );
       }
 
