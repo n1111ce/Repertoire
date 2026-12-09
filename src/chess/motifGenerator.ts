@@ -301,6 +301,26 @@ function countPiece(list: PieceSpec[], type: PieceSymbol, color: Color): number 
   return c;
 }
 
+/** Rejects any position where a side has two bishops on the same square color (e.g. two dark-squared bishops). */
+function hasSameColorBishops(list: PieceSpec[]): boolean {
+  let wLight = 0;
+  let wDark = 0;
+  let bLight = 0;
+  let bDark = 0;
+  for (const p of list) {
+    if (p.type !== 'b') continue;
+    const isLight = (p.f + p.r) % 2 === 1;
+    if (p.color === 'w') {
+      if (isLight) wLight++;
+      else wDark++;
+    } else {
+      if (isLight) bLight++;
+      else bDark++;
+    }
+  }
+  return wLight > 1 || wDark > 1 || bLight > 1 || bDark > 1;
+}
+
 /**
  * Universal Retrograde Prelude Engine (1 step):
  * Prepends 1 forcing prelude (2 plies: User Check/Decoy -> Opponent Forced Reply)
@@ -350,6 +370,7 @@ function tryPrependOnePrelude(
     candMoves: UciStep[],
     isDecoyCapture: boolean
   ): boolean => {
+    if (hasSameColorBishops(candPieces)) return false;
     const { fen, side, mapSq } = transformBoard(candPieces, mirrorH, flipColor);
     let chess: Chess;
     try {
@@ -532,6 +553,7 @@ function addBalancedClutter(
   const validate = (
     list: PieceSpec[]
   ): { fen: string; side: Side; sanMoves: string[] } | null => {
+    if (hasSameColorBishops(list)) return null;
     const { fen, side, mapSq } = transformBoard(list, mirrorH, flipColor);
     let chess: Chess;
     try {
@@ -607,6 +629,7 @@ function addBalancedClutter(
     { f: 3, r: 2, type: 'p' }, { f: 4, r: 3, type: 'p' }, { f: 5, r: 1, type: 'p' },
     { f: 6, r: 1, type: 'p' }, { f: 7, r: 1, type: 'p' },
     { f: 1, r: 2, type: 'n' }, { f: 2, r: 2, type: 'b' }, { f: 3, r: 1, type: 'b' },
+    { f: 2, r: 1, type: 'b' }, { f: 4, r: 1, type: 'b' },
     { f: 0, r: 0, type: 'r' }, { f: 2, r: 0, type: 'r' }, { f: 3, r: 2, type: 'n' },
     { f: 3, r: 1, type: 'r' }, { f: 2, r: 2, type: 'r' }, { f: 1, r: 0, type: 'q' },
     { f: 2, r: 1, type: 'q' },
@@ -617,6 +640,7 @@ function addBalancedClutter(
     { f: 3, r: 5, type: 'p' }, { f: 4, r: 4, type: 'p' }, { f: 5, r: 6, type: 'p' },
     { f: 6, r: 6, type: 'p' }, { f: 7, r: 6, type: 'p' },
     { f: 1, r: 5, type: 'n' }, { f: 2, r: 5, type: 'b' }, { f: 3, r: 6, type: 'b' },
+    { f: 2, r: 6, type: 'b' }, { f: 1, r: 5, type: 'b' },
     { f: 0, r: 7, type: 'r' }, { f: 2, r: 7, type: 'r' }, { f: 1, r: 4, type: 'b' },
     { f: 3, r: 5, type: 'r' }, { f: 2, r: 4, type: 'r' }, { f: 1, r: 7, type: 'q' },
     { f: 2, r: 5, type: 'q' }, { f: 3, r: 4, type: 'n' },

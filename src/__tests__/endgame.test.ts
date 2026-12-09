@@ -177,6 +177,19 @@ describe('Tactical Motifs & Procedural Generator', () => {
         hasFreePieceCaptureShortcut(m.fen, m.moves[0]),
         `${recipe.id}: must not have an unintended 1-move free-piece capture shortcut`
       ).toBe(false);
+      // Neither side may have two bishops on the same square color!
+      let wL = 0, wD = 0, bL = 0, bD = 0;
+      const bGrid = new Chess(m.fen).board();
+      for (let r = 0; r < 8; r++) {
+        for (let f = 0; f < 8; f++) {
+          const cell = bGrid[r][f];
+          if (!cell || cell.type !== 'b') continue;
+          const isLight = (f + (7 - r)) % 2 === 1;
+          if (cell.color === 'w') { if (isLight) wL++; else wD++; }
+          else { if (isLight) bL++; else bD++; }
+        }
+      }
+      expect(wL <= 1 && wD <= 1 && bL <= 1 && bD <= 1, `${recipe.id}: must not have same-color bishops`).toBe(true);
       if (moved && moved.piece !== 'k') nonKingCount++;
     }
     expect(nonKingCount, 'Most pre-blunder moves should be non-king piece blunders').toBeGreaterThanOrEqual(12);

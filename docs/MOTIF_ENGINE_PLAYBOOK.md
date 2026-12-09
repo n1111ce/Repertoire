@@ -18,7 +18,7 @@ The same recursive algorithm powers all difficulty levels (`L1` = 1–2 user mov
 1. **Stage 1 — Abstract Motif Core ($P_0$):**
    Build the core motif geometry with maximum abstraction.
 2. **Stage 2 — Equal-Material Board Population:**
-   Add realistic middlegame pieces with standard chess caps (`max 1 Q, 2 R, 2 B, 2 N, 8 P` per side) and equal material (`|matDiff| <= 110 cp`).
+   Add realistic middlegame pieces with standard chess caps (`max 1 Q, 2 R, 1 light B, 1 dark B, 2 N, 8 P` per side — never two same-colored bishops!) and equal material (`|matDiff| <= 110 cp`).
 3. **Stage 3 — Engine Uniqueness Gate (`bestMove === motifMove`):**
    Ask Stockfish 19 NNUE for the best move in $P_0$.
    - If Stockfish's best move is **not** the motif move (excluding equivalent mate-in-1 transpositions) → **reject and restart**.
