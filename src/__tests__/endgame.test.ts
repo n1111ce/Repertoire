@@ -143,16 +143,35 @@ describe('Tactical Motifs & Procedural Generator', () => {
     }
   });
 
-  it('synthesizes a legal retrograde pre-blunder move for every motif recipe', () => {
+  it('synthesizes a legal, calm, non-king-biased pre-blunder move for every motif recipe', () => {
+    let nonKingCount = 0;
     for (const recipe of MOTIF_RECIPES) {
       const m = generateMotifById(recipe.id, 1);
       expect(m.preBlunderFen, `${recipe.id} should have preBlunderFen`).toBeTruthy();
       expect(m.blunderMove, `${recipe.id} should have blunderMove`).toBeTruthy();
       const pre = new Chess(m.preBlunderFen!);
+      // Neither side's king may be in check before the blunder!
+      expect(pre.inCheck(), `${recipe.id}: opponent king must not be in check in preBlunderFen`).toBe(false);
+      const userColor = m.side === 'white' ? 'w' : 'b';
+      const oppColor = m.side === 'white' ? 'b' : 'w';
+      let userKingSq: string | null = null;
+      for (const row of pre.board()) {
+        for (const cell of row) {
+          if (cell && cell.type === 'k' && cell.color === userColor) userKingSq = cell.square;
+        }
+      }
+      expect(userKingSq).not.toBeNull();
+      expect(
+        pre.isAttacked(userKingSq as Parameters<typeof pre.isAttacked>[0], oppColor),
+        `${recipe.id}: user king must NOT be in check on opponent's turn in preBlunderFen`
+      ).toBe(false);
+
       const moved = pre.move({ from: m.blunderMove!.from, to: m.blunderMove!.to });
       expect(moved, `${recipe.id}: blunderMove must be legal in preBlunderFen`).not.toBeNull();
       expect(pre.fen().split(' ')[0]).toBe(m.fen.split(' ')[0]);
+      if (moved && moved.piece !== 'k') nonKingCount++;
     }
+    expect(nonKingCount, 'Most pre-blunder moves should be non-king piece blunders').toBeGreaterThanOrEqual(12);
   });
 });
 

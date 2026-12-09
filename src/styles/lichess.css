@@ -538,12 +538,14 @@ body {
 }
 
 .stat-chip {
-  padding: 3px 8px;
+  padding: 3px 7px;
   border-radius: 4px;
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .stat-chip.accent {

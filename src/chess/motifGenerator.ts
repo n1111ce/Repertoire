@@ -388,8 +388,17 @@ function addBalancedClutter(
     { f: 1, r: 7, type: 'q' },
   ];
 
+  const MAX_PIECES: Record<PieceSymbol, number> = { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 };
+  const withinLimit = (type: PieceSymbol, color: Color): boolean => {
+    let count = 0;
+    for (const p of pieces) {
+      if (p.color === color && p.type === type) count++;
+    }
+    return count < MAX_PIECES[type];
+  };
+
   const tryAddSingle = (f: number, r: number, type: PieceSymbol, color: Color): boolean => {
-    if (isReserved(f, r)) return false;
+    if (isReserved(f, r) || !withinLimit(type, color)) return false;
     const trial = [...pieces, { f, r, type, color }];
     const res = validate(trial);
     if (!res) return false;
@@ -404,6 +413,7 @@ function addBalancedClutter(
     b: { f: number; r: number; type: PieceSymbol }
   ): boolean => {
     if (isReserved(w.f, w.r) || isReserved(b.f, b.r)) return false;
+    if (!withinLimit(w.type, 'w') || !withinLimit(b.type, 'b')) return false;
     if (w.f === b.f && w.r === b.r) return false;
     const trial = [
       ...pieces,
@@ -1755,6 +1765,16 @@ export function findPreBlunderCandidates(
         continue;
       }
 
+      // CRITICAL LEGALITY GUARD:
+      // 1) User's king MUST NOT be in check on opponent's turn (otherwise opponent could capture the king!)
+      if (userKing && beforeChess.isAttacked(sq(userKing.f, userKing.r), oppColor)) {
+        continue;
+      }
+      // 2) Opponent's king should NOT already be in check in a calm balanced pre-blunder position
+      if (beforeChess.inCheck()) {
+        continue;
+      }
+
       const fromSq = sq(of, or);
       const toSq = sq(p.f, p.r);
       let moved;
@@ -1766,27 +1786,41 @@ export function findPreBlunderCandidates(
       if (!moved || moved.promotion) continue;
       if (beforeChess.fen().split(' ')[0] !== afterBoardStr) continue;
 
-      // Score how strongly this un-move explains WHY the position was balanced before the blunder
-      let score = Math.random() * 6;
-      if (tacticTo && attacksSquare(of, or, p.type, oppColor, tacticTo[0], tacticTo[1])) {
-        score += 70; // Piece was guarding the key tactical/mating square!
+      // Smart causal blunder scoring: strongly prefer realistic non-king piece blunders
+      // (rooks, queens, bishops, knights, pawns abandoning a defense or walking into a tactic)
+      let score = Math.random() * 18;
+      if (p.type !== 'k') {
+        score += 35;
+        if (tacticTo && attacksSquare(of, or, p.type, oppColor, tacticTo[0], tacticTo[1])) {
+          score += 80; // Piece was defending the key tactical/mating square and blundered away!
+        }
+        if (tacticFrom && tacticTo && isOnRayBetween(of, or, tacticFrom[0], tacticFrom[1], tacticTo[0], tacticTo[1])) {
+          score += 65; // Piece was blocking the check/attack ray and stepped aside!
+        }
+        if (tacticFrom && attacksSquare(of, or, p.type, oppColor, tacticFrom[0], tacticFrom[1])) {
+          score += 60; // Piece was attacking/contesting the user's tactical piece!
+        }
+        if (
+          tacticTo &&
+          tacticPiece &&
+          attacksSquare(tacticTo[0], tacticTo[1], tacticPiece, userColor, p.f, p.r)
+        ) {
+          score += 55; // Piece blundered by walking straight into the fork/skewer/pin!
+        }
+        if (p.type === 'r' || p.type === 'b' || p.type === 'n') score += 12;
+        else if (p.type === 'q') score += 8;
+        else if (p.type === 'p') score += 10;
+      } else {
+        // King moves only as last resort (or when the king itself walked into a fork/skewer)
+        score -= 45;
+        if (
+          tacticTo &&
+          tacticPiece &&
+          attacksSquare(tacticTo[0], tacticTo[1], tacticPiece, userColor, p.f, p.r)
+        ) {
+          score += 20;
+        }
       }
-      if (tacticFrom && attacksSquare(of, or, p.type, oppColor, tacticFrom[0], tacticFrom[1])) {
-        score += 55; // Piece was attacking/contesting the user's tactical piece!
-      }
-      if (tacticFrom && tacticTo && isOnRayBetween(of, or, tacticFrom[0], tacticFrom[1], tacticTo[0], tacticTo[1])) {
-        score += 50; // Piece was blocking the check/attack ray!
-      }
-      if (
-        tacticTo &&
-        tacticPiece &&
-        attacksSquare(tacticTo[0], tacticTo[1], tacticPiece, userColor, p.f, p.r)
-      ) {
-        score += 45; // Piece walked straight into the fork/skewer/pin/tactic!
-      }
-      if (p.type === 'k') score += 30;
-      else if (p.type === 'r' || p.type === 'q') score += 20;
-      else if (p.type === 'b' || p.type === 'n') score += 10;
 
       results.push({
         preBlunderFen: beforeFen,
@@ -1797,7 +1831,18 @@ export function findPreBlunderCandidates(
   }
 
   results.sort((a, b) => b.score - a.score);
-  return results.slice(0, maxCandidates);
+
+  // Diversify across pieces (max 2 candidate moves per destination piece) so Stockfish tests varied blunders
+  const diverse: PreBlunderCandidate[] = [];
+  const perDestCount = new Map<string, number>();
+  for (const r of results) {
+    const c = perDestCount.get(r.blunderMove.to) ?? 0;
+    if (c >= 2) continue;
+    perDestCount.set(r.blunderMove.to, c + 1);
+    diverse.push(r);
+    if (diverse.length >= maxCandidates) break;
+  }
+  return diverse;
 }
 
 function formatPreEval(userCp: number): string {
