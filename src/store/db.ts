@@ -18,6 +18,7 @@ export interface AppDataSnapshot {
   settings: AppSettings;
   activeRepertoireId: string | null;
   solvedEndgames: string[];
+  solvedMotifs: string[];
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -69,7 +70,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
   try {
     const db = await openDb();
     const tx = db.transaction([STORE_REPS, STORE_CARDS, STORE_META], 'readonly');
-    const [reps, cardList, settingsRow, activeRow, initializedRow, solvedRow] = await Promise.all([
+    const [reps, cardList, settingsRow, activeRow, initializedRow, solvedRow, motifsRow] = await Promise.all([
       txPromise<Repertoire[]>(tx.objectStore(STORE_REPS).getAll()),
       txPromise<SrsCard[]>(tx.objectStore(STORE_CARDS).getAll()),
       txPromise<{ key: string; value: AppSettings } | undefined>(
@@ -83,6 +84,9 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       ),
       txPromise<{ key: string; value: string[] } | undefined>(
         tx.objectStore(STORE_META).get('solvedEndgames')
+      ),
+      txPromise<{ key: string; value: string[] } | undefined>(
+        tx.objectStore(STORE_META).get('solvedMotifs')
       ),
     ]);
     db.close();
@@ -112,8 +116,9 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
         : (repertoires[0]?.id ?? null);
 
     const solvedEndgames = Array.isArray(solvedRow?.value) ? solvedRow.value : [];
+    const solvedMotifs = Array.isArray(motifsRow?.value) ? motifsRow.value : [];
 
-    return { repertoires, cards, settings, activeRepertoireId, solvedEndgames };
+    return { repertoires, cards, settings, activeRepertoireId, solvedEndgames, solvedMotifs };
   } catch {
     // Fallback if IndexedDB is unavailable
     const starters = createStarterRepertoires();
@@ -123,6 +128,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       settings: { ...DEFAULT_SETTINGS },
       activeRepertoireId: starters[0]?.id ?? null,
       solvedEndgames: [],
+      solvedMotifs: [],
     };
   }
 }
@@ -183,4 +189,8 @@ export async function saveActiveRepertoireId(id: string | null): Promise<void> {
 
 export async function saveSolvedEndgames(ids: string[]): Promise<void> {
   await saveMeta('solvedEndgames', ids);
+}
+
+export async function saveSolvedMotifs(ids: string[]): Promise<void> {
+  await saveMeta('solvedMotifs', ids);
 }

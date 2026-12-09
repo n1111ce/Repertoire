@@ -1,4 +1,4 @@
-import { getTrainableNodeIds } from '../chess/tree';
+import { fenTurn, getTrainableNodeIds } from '../chess/tree';
 import type { PracticeFilter, Repertoire, SrsCard } from '../types';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -24,8 +24,7 @@ export function createNewCard(repertoireId: string, nodeId: string): SrsCard {
 /**
  * Updates an SRS card using an SM-2 variant tuned for chess opening drills.
  * - `correctFirstTry = true`: progresses interval (1d -> 4d -> interval * ease).
- * - `correctFirstTry = false`: resets reps, lowers ease slightly, schedules for 10 min later
- *   (and in-session requeue handles immediate reinforcement).
+ * - `correctFirstTry = false`: resets reps, lowers ease slightly, schedules for 10 min later.
  */
 export function reviewCard(
   card: SrsCard,
@@ -59,7 +58,7 @@ export function reviewCard(
       lapses: card.lapses + 1,
       ease,
       intervalDays: 0,
-      dueAt: now + 10 * 60 * 1000, // due again in 10 minutes
+      dueAt: now + 10 * 60 * 1000,
       lastReviewedAt: now,
     };
   }
@@ -98,9 +97,91 @@ export function getRepertoireStats(
 }
 
 /**
- * Builds an ordered queue of nodeIds to drill for a repertoire.
- * Prioritizes overdue cards first, then new cards (by shallower ply first so you
- * learn opening moves in natural order from move 1!).
+ * A complete opening line from root (move 1) down to a leaf node.
+ * `nodeIds` contains `[rootId, move1Id, move2Id, ..., leafId]`.
+ */
+export interface PracticeLine {
+  nodeIds: string[];
+  dueCount: number;
+}
+
+function isNodeDue(
+  rep: Repertoire,
+  nodeId: string,
+  cards: Record<string, SrsCard>,
+  now: number
+): boolean {
+  const node = rep.nodes[nodeId];
+  if (!node || node.childrenIds.length === 0) return false;
+  if (fenTurn(node.fen) !== rep.color) return false;
+  const c = cards[cardKey(rep.id, nodeId)];
+  return !c || c.lastReviewedAt === null || c.dueAt <= now;
+}
+
+/**
+ * Enumerates all complete lines (from Move 1 / root to every leaf) in the repertoire
+ * and returns the lines to practice:
+ * - `'due'`: lines containing at least one due or new user move
+ * - `'all'`: every line containing at least one user move
+ * - `'branch'`: every line passing through `branchNodeId` (still played from Move 1!)
+ */
+export function buildPracticeLines(
+  rep: Repertoire,
+  cards: Record<string, SrsCard>,
+  filter: PracticeFilter,
+  branchNodeId?: string,
+  now: number = Date.now()
+): PracticeLine[] {
+  const allPaths: string[][] = [];
+
+  const dfs = (nodeId: string, path: string[]) => {
+    const node = rep.nodes[nodeId];
+    if (!node) return;
+    const nextPath = [...path, nodeId];
+    if (node.childrenIds.length === 0) {
+      allPaths.push(nextPath);
+      return;
+    }
+    for (const childId of node.childrenIds) {
+      dfs(childId, nextPath);
+    }
+  };
+
+  dfs(rep.rootId, []);
+
+  const lines: PracticeLine[] = [];
+  for (const path of allPaths) {
+    if (path.length <= 1) continue;
+
+    if (filter === 'branch' && branchNodeId && !path.includes(branchNodeId)) {
+      continue;
+    }
+
+    // Check if this line has at least one user-turn move (any non-leaf node on path)
+    let userMoves = 0;
+    let dueCount = 0;
+    for (let i = 0; i < path.length - 1; i++) {
+      const id = path[i];
+      const n = rep.nodes[id];
+      if (n && fenTurn(n.fen) === rep.color) {
+        userMoves++;
+        if (isNodeDue(rep, id, cards, now)) {
+          dueCount++;
+        }
+      }
+    }
+
+    if (userMoves === 0) continue;
+    if (filter === 'due' && dueCount === 0) continue;
+
+    lines.push({ nodeIds: path, dueCount });
+  }
+
+  return lines;
+}
+
+/**
+ * Legacy helper returning individual trainable nodeIds in order.
  */
 export function buildPracticeQueue(
   rep: Repertoire,
@@ -109,14 +190,14 @@ export function buildPracticeQueue(
   branchNodeId?: string,
   now: number = Date.now()
 ): string[] {
-  const startId = filter === 'branch' && branchNodeId && rep.nodes[branchNodeId]
-    ? branchNodeId
-    : rep.rootId;
+  const startId =
+    filter === 'branch' && branchNodeId && rep.nodes[branchNodeId]
+      ? branchNodeId
+      : rep.rootId;
 
   const trainable = getTrainableNodeIds(rep, startId);
 
   if (filter === 'all' || filter === 'branch') {
-    // Natural opening order: shallower moves first
     return trainable.sort((a, b) => (rep.nodes[a]?.ply ?? 0) - (rep.nodes[b]?.ply ?? 0));
   }
 
