@@ -17,6 +17,8 @@ import {
   getRepertoireStats,
   reviewCard,
 } from '../srs/scheduler';
+import { parseBackup, serializeBackup } from '../store/db';
+import { DEFAULT_SETTINGS } from '../types';
 
 describe('Repertoire Tree', () => {
   it('adds moves, branches, promotes, and deletes cleanly', () => {
@@ -118,5 +120,32 @@ describe('SRS Scheduler', () => {
     const stats = getRepertoireStats(repertoire, {});
     expect(stats.total).toBe(3);
     expect(stats.due).toBe(3);
+  });
+});
+
+describe('Backup & Restore', () => {
+  it('round-trips repertoires, SRS cards, and settings via JSON', () => {
+    const { repertoire } = createRepertoireFromPgn(
+      'Sicilian',
+      'black',
+      '1. e4 c5 2. Nf3 d6 3. d4 cxd4'
+    );
+    const card = reviewCard(createNewCard(repertoire.id, repertoire.rootId), true, 1_700_000_000_000);
+    const json = serializeBackup({
+      repertoires: [repertoire],
+      cards: { [card.key]: card },
+      settings: { ...DEFAULT_SETTINGS, boardTheme: 'green' },
+      activeRepertoireId: repertoire.id,
+    });
+
+    const parsed = parseBackup(json);
+    expect(parsed.repertoires.length).toBe(1);
+    expect(parsed.repertoires[0].name).toBe('Sicilian');
+    expect(parsed.cards[card.key].reps).toBe(1);
+    expect(parsed.settings.boardTheme).toBe('green');
+    expect(parsed.activeRepertoireId).toBe(repertoire.id);
+
+    expect(() => parseBackup('not json')).toThrow();
+    expect(() => parseBackup('{}')).toThrow();
   });
 });

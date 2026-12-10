@@ -6,8 +6,6 @@ import {
   type SrsCard,
 } from '../types';
 
-import type { MotifProgress } from '../srs/motifSrs';
-
 const DB_NAME = 'repertoire_db';
 const DB_VERSION = 1;
 const STORE_REPS = 'repertoires';
@@ -19,9 +17,15 @@ export interface AppDataSnapshot {
   cards: Record<string, SrsCard>;
   settings: AppSettings;
   activeRepertoireId: string | null;
-  solvedEndgames: string[];
-  solvedMotifs: string[];
-  motifProgress: Record<string, MotifProgress>;
+}
+
+export interface BackupPayload {
+  version: 1;
+  exportedAt: number;
+  repertoires: Repertoire[];
+  cards: Record<string, SrsCard>;
+  settings: AppSettings;
+  activeRepertoireId: string | null;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -73,7 +77,7 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
   try {
     const db = await openDb();
     const tx = db.transaction([STORE_REPS, STORE_CARDS, STORE_META], 'readonly');
-    const [reps, cardList, settingsRow, activeRow, initializedRow, solvedRow, motifsRow, motifProgRow] = await Promise.all([
+    const [reps, cardList, settingsRow, activeRow, initializedRow] = await Promise.all([
       txPromise<Repertoire[]>(tx.objectStore(STORE_REPS).getAll()),
       txPromise<SrsCard[]>(tx.objectStore(STORE_CARDS).getAll()),
       txPromise<{ key: string; value: AppSettings } | undefined>(
@@ -84,15 +88,6 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       ),
       txPromise<{ key: string; value: boolean } | undefined>(
         tx.objectStore(STORE_META).get('initialized')
-      ),
-      txPromise<{ key: string; value: string[] } | undefined>(
-        tx.objectStore(STORE_META).get('solvedEndgames')
-      ),
-      txPromise<{ key: string; value: string[] } | undefined>(
-        tx.objectStore(STORE_META).get('solvedMotifs')
-      ),
-      txPromise<{ key: string; value: Record<string, MotifProgress> } | undefined>(
-        tx.objectStore(STORE_META).get('motifProgress')
       ),
     ]);
     db.close();
@@ -121,19 +116,11 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
         ? activeRow.value
         : (repertoires[0]?.id ?? null);
 
-    const solvedEndgames = Array.isArray(solvedRow?.value) ? solvedRow.value : [];
-    const solvedMotifs = Array.isArray(motifsRow?.value) ? motifsRow.value : [];
-    const motifProgress =
-      motifProgRow?.value && typeof motifProgRow.value === 'object' ? motifProgRow.value : {};
-
     return {
       repertoires,
       cards,
       settings,
       activeRepertoireId,
-      solvedEndgames,
-      solvedMotifs,
-      motifProgress,
     };
   } catch {
     // Fallback if IndexedDB is unavailable
@@ -143,9 +130,6 @@ export async function loadAllData(): Promise<AppDataSnapshot> {
       cards: {},
       settings: { ...DEFAULT_SETTINGS },
       activeRepertoireId: starters[0]?.id ?? null,
-      solvedEndgames: [],
-      solvedMotifs: [],
-      motifProgress: {},
     };
   }
 }
@@ -204,16 +188,110 @@ export async function saveActiveRepertoireId(id: string | null): Promise<void> {
   await saveMeta('activeRepertoireId', id);
 }
 
-export async function saveSolvedEndgames(ids: string[]): Promise<void> {
-  await saveMeta('solvedEndgames', ids);
+/** Serializes all repertoires, SRS review history, and settings into a portable JSON string. */
+export function serializeBackup(data: AppDataSnapshot): string {
+  const payload: BackupPayload = {
+    version: 1,
+    exportedAt: Date.now(),
+    repertoires: data.repertoires,
+    cards: data.cards,
+    settings: data.settings,
+    activeRepertoireId: data.activeRepertoireId,
+  };
+  return JSON.stringify(payload, null, 2);
 }
 
-export async function saveSolvedMotifs(ids: string[]): Promise<void> {
-  await saveMeta('solvedMotifs', ids);
+/** Validates and parses a JSON backup created by `serializeBackup`. Throws on invalid input. */
+export function parseBackup(json: string): BackupPayload {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    throw new Error('Invalid JSON backup');
+  }
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Backup must be a JSON object');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.repertoires)) {
+    throw new Error('Backup is missing repertoires array');
+  }
+  const repertoires = obj.repertoires.filter(
+    (r): r is Repertoire =>
+      Boolean(r) &&
+      typeof r === 'object' &&
+      typeof (r as Repertoire).id === 'string' &&
+      typeof (r as Repertoire).name === 'string' &&
+      ((r as Repertoire).color === 'white' || (r as Repertoire).color === 'black') &&
+      typeof (r as Repertoire).rootId === 'string' &&
+      Boolean((r as Repertoire).nodes) &&
+      typeof (r as Repertoire).nodes === 'object'
+  );
+  if (repertoires.length === 0 && obj.repertoires.length > 0) {
+    throw new Error('No valid repertoires found in backup');
+  }
+
+  const cards: Record<string, SrsCard> = {};
+  if (obj.cards && typeof obj.cards === 'object') {
+    for (const [k, v] of Object.entries(obj.cards as Record<string, unknown>)) {
+      if (
+        v &&
+        typeof v === 'object' &&
+        typeof (v as SrsCard).key === 'string' &&
+        typeof (v as SrsCard).repertoireId === 'string' &&
+        typeof (v as SrsCard).nodeId === 'string'
+      ) {
+        cards[k] = v as SrsCard;
+      }
+    }
+  }
+
+  const settings: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    ...(obj.settings && typeof obj.settings === 'object' ? (obj.settings as Partial<AppSettings>) : {}),
+  };
+
+  const activeRepertoireId =
+    typeof obj.activeRepertoireId === 'string' &&
+    repertoires.some((r) => r.id === obj.activeRepertoireId)
+      ? obj.activeRepertoireId
+      : (repertoires[0]?.id ?? null);
+
+  return {
+    version: 1,
+    exportedAt: typeof obj.exportedAt === 'number' ? obj.exportedAt : Date.now(),
+    repertoires,
+    cards,
+    settings,
+    activeRepertoireId,
+  };
 }
 
-export async function saveMotifProgress(
-  progress: Record<string, MotifProgress>
-): Promise<void> {
-  await saveMeta('motifProgress', progress);
+/** Replaces IndexedDB contents with a parsed backup payload (repertoires + SRS cards + settings). */
+export async function restoreBackupToDb(backup: BackupPayload): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction([STORE_REPS, STORE_CARDS, STORE_META], 'readwrite');
+  const repStore = tx.objectStore(STORE_REPS);
+  const cardStore = tx.objectStore(STORE_CARDS);
+  const metaStore = tx.objectStore(STORE_META);
+
+  repStore.clear();
+  cardStore.clear();
+
+  for (const rep of backup.repertoires) {
+    repStore.put(rep);
+  }
+  for (const card of Object.values(backup.cards)) {
+    cardStore.put(card);
+  }
+  metaStore.put({ key: 'settings', value: backup.settings });
+  metaStore.put({ key: 'activeRepertoireId', value: backup.activeRepertoireId });
+  metaStore.put({ key: 'initialized', value: true });
+
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
 }

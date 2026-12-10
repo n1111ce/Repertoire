@@ -2,7 +2,7 @@ export type Side = 'white' | 'black';
 
 export type BoardTheme = 'brown' | 'green' | 'blue' | 'slate';
 
-export type AppMode = 'practice' | 'build' | 'endgame' | 'motif';
+export type AppMode = 'practice' | 'build';
 
 export type PracticeFilter = 'due' | 'all' | 'branch';
 
